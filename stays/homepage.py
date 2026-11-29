@@ -1,9 +1,14 @@
 """Reads the stay in progress from the Stays AppDaemon app's HA sensor."""
+import logging
 from datetime import datetime
 
 from bdh_sdk import Stay
 from bdh_sdk.ha import get_entity_state
 from bdh_sdk.settings import app_setting
+
+from . import assistant
+
+log = logging.getLogger(__name__)
 
 DEFAULT_ENTITY = "sensor.bdl_stay_current"
 NO_STAY = "none"
@@ -28,6 +33,15 @@ def _when(value):
 
 
 def current_stay():
+    stay = _read()
+    try:
+        assistant.follow(stay)
+    except Exception:  # never let it break the stay lookup
+        log.exception("voice assistant stay check failed")
+    return stay
+
+
+def _read():
     entity_id = entity()
     state = get_entity_state(entity_id)
     if not isinstance(state, dict):

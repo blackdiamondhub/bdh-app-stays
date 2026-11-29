@@ -1,3 +1,4 @@
+import unittest
 from datetime import datetime, time, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
@@ -5,7 +6,17 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from bdh_sdk import INFO, ON, WARN, Reading, Stay
-from stays import card, homepage
+from stays import assistant, card, homepage
+
+REAL_FOLLOW = assistant.follow
+
+
+def setUpModule():
+    # Stay lookups elsewhere in these tests mustn't touch the assistant switch.
+    p = patch.object(assistant, "follow")
+    p.start()
+    unittest.addModuleCleanup(p.stop)
+
 
 LODGE = timezone(timedelta(hours=-7))
 
@@ -205,3 +216,86 @@ class BrokerTests(SimpleTestCase):
             "input_select.bdl_occupancy": ("home", {})}))
         c = card.lodge_card()
         self.assertEqual((c.title, c.detail), ("Lodge empty", "No upcoming stays"))
+
+
+class AssistantOnEachStayTests(SimpleTestCase):
+    """A new stay turns the hub's voice assistant switch back on (once)."""
+
+    def setUp(self):
+        from bdh_sdk import settings
+        from bdh_sdk.testing import FakeBroker
+
+        from stays import assistant
+        from stays.plugin import spec
+
+        saved = settings._store
+        self.broker = FakeBroker.for_plugin(spec, install=True)
+        self.broker.start()
+        self.addCleanup(settings.set_store, saved)
+        self.addCleanup(self.broker.stop)
+        self.broker.assistant = {"enabled": False, "changed_at": None, "source": "screen",
+                                 "reason": ""}
+        self.assistant = assistant
+        patcher = patch.object(assistant, "_seen", None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sets(self):
+        return self.broker.ops("assistant.set")
+
+    def test_first_run_only_remembers_the_stay(self):
+        self.assertFalse(self.assistant.handle("abc"))
+        self.assertEqual(self.sets(), [])
+        self.assertFalse(self.broker.assistant["enabled"])
+
+    def test_new_stay_turns_it_on_once(self):
+        self.assistant.handle("")  # between stays
+        self.assertTrue(self.assistant.handle("abc"))
+        self.assertFalse(self.assistant.handle("abc"))
+        self.assertEqual(self.sets(), [{"enabled": True, "reason": "new stay"}])
+        self.assertTrue(self.broker.assistant["enabled"])
+        self.assertEqual(self.broker.assistant["source"], "app:stays")
+
+    def test_stay_ending_leaves_it_alone(self):
+        self.assistant.handle("abc")
+        self.assertFalse(self.assistant.handle(""))
+        self.assertEqual(self.sets(), [])
+
+    def test_setting_off(self):
+        self.broker.settings[("stays", "assistant_on_each_stay")] = False
+        self.assistant.handle("")
+        self.assertFalse(self.assistant.handle("abc"))
+        self.assertEqual(self.sets(), [])
+
+    def test_without_permission_it_tries_again_next_start(self):
+        from bdh_sdk import rpc
+
+        self.broker.permissions = [p for p in self.broker.permissions if p != "assistant.control"]
+        self.assistant.handle("")
+        with self.assertRaises(rpc.BrokerError):
+            self.assistant.handle("abc")
+        self.assertFalse(self.broker.assistant["enabled"])
+        self.broker.permissions.append("assistant.control")
+        self.assertTrue(self.assistant.handle("abc"))
+
+    def test_no_guest_name_is_stored(self):
+        self.assistant.handle(self.assistant.stay_key(Stay("The Smiths")))
+        stored = [p for p in self.broker.ops("state.set")]
+        self.assertNotIn("Smiths", repr(stored))
+
+    def test_stay_lookup_follows_the_stay_and_never_breaks(self):
+        from time import sleep
+
+        self.broker.on("ha.get_entity_state", lambda p: _state(
+            "The Smiths", guest="The Smiths", arrival="2026-11-07T16:00:00-07:00"))
+        with patch.object(self.assistant, "follow", REAL_FOLLOW), \
+                patch.object(self.assistant, "handle", side_effect=RuntimeError("boom")) as handle, \
+                self.assertLogs("stays.assistant", "ERROR") as logs:
+            self.assertEqual(homepage.current_stay().guest, "The Smiths")
+            for _ in range(250):
+                if logs.output:
+                    break
+                sleep(0.02)
+            homepage.current_stay()  # same stay: no second check
+        handle.assert_called_once_with(
+            self.assistant.stay_key(Stay("The Smiths", datetime(2026, 11, 7, 16, tzinfo=LODGE))))

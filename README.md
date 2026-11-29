@@ -32,6 +32,18 @@ Readings: **Inside** (average of the rooms matching the room pattern) and
 (failed steps of the last mode change that are still wrong); they clear once
 fixed. Tapping the card opens the vacation mode page.
 
+## Voice assistant on for each stay
+
+Guests can switch the wall screens' voice assistant off (the hub's voice
+assistant switch, 2.1+); it stays off until someone turns it back on. With
+`assistant_on_each_stay` (default on) the app turns it back on the first time
+it sees a new stay, so the next guests find it working. It calls the hub's
+`assistant.set` once per stay (permission `assistant.control`, recorded as
+`app:stays`, reason "new stay") and remembers only the opaque stay key, never
+a name. The very first run just records the stay in progress; a stay ending
+changes nothing. If the call fails it is tried again when the app restarts.
+It never delays or breaks the stay lookup (it runs in the background).
+
 ## Settings
 
 | Setting | Default | |
@@ -43,6 +55,7 @@ fixed. Tapping the card opens the vacation mode page.
 | `BDH_STAYS_HOT_TUB_ENTITY` | `sensor.hot_tub_current_temperature` | |
 | `BDH_STAYS_INSIDE_ENTITY` | `sensor.main_floor_temperature` | thermostat shown as Inside |
 | `BDH_STAYS_CARD_URL` | `vacation_mode` | URL name the card opens |
+| `assistant_on_each_stay` | on | turn the voice assistant on for each new stay (2.1+) |
 
 Settings are set on the hub's Settings page. Home Assistant is read through
 the hub's broker; the app has no network access of its own.
