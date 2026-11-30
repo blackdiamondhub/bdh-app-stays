@@ -1,19 +1,51 @@
 # bdh-app-stays
 
-Black Diamond Hub app that puts the homepage in **guest mode** while guests are
-staying (or **owner mode** during an owner visit), and provides the **lodge
-card** at the top of the homepage.
+Black Diamond Hub app for the lodge's **stays**. It puts the homepage in
+**guest mode** while guests are staying (or **owner mode** during an owner
+visit), keeps the list of stays on its **Stays** page, shares a "Booked"
+**availability calendar**, and provides the **lodge card** at the top of the
+homepage.
 
-It has no pages or tiles. Its `stay` hook reads the sensor published by the
-Stays AppDaemon app (`appdaemon-bdl-stays`): `sensor.bdl_stay_current` is
-`none` between stays and the guest's name during one, with `guest`,
-`arrival`, `checkout` and `owner` attributes. The hub only gets the name,
-times and owner flag; door PINs on the sensor are never passed on, because
-the homepage is a kiosk.
+## Stays page (3.0+)
 
-If Home Assistant can't be reached, or the sensor is `unknown`/`unavailable`
-(e.g. AppDaemon hasn't republished it after an HA restart), the hook raises
-and the hub keeps the last known stay until its checkout.
+Owners (hub admins) add, edit and cancel stays on the Stays tile (owner mode
+only; everyone else gets 403). A stay is a guest name, arrival and checkout
+(lodge time; new stays start at the `arrival_time` / `checkout_time`
+settings, 16:00 / 11:00), an owner-visit flag and private notes. Stays can't
+overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
+other apps see the same stay after its name or dates are edited. Cancelling a
+stay deletes it. Door PINs and preheat come in later betas.
+
+## Where the current stay comes from
+
+`stay_source` picks what the `stay` hook reports:
+
+- `ha_sensor` (default): the sensor published by the Stays AppDaemon app
+  (`appdaemon-bdl-stays`). `sensor.bdl_stay_current` is `none` between stays
+  and the guest's name during one, with `guest`, `arrival`, `checkout` and
+  `owner` attributes. If Home Assistant can't be reached, or the sensor is
+  `unknown`/`unavailable` (e.g. AppDaemon hasn't republished it after an HA
+  restart), the hook raises and the hub keeps the last known stay until its
+  checkout.
+- `app`: the stay on the Stays page whose arrival <= now < checkout, with its
+  UUID as the stay `id`.
+
+The hub only gets the name, times, owner flag and id; door PINs are never
+passed on, because the homepage is a kiosk. Switch to `app` once bdl_stays
+is turned off.
+
+## Availability calendar
+
+The app shares `availability` ("Lodge availability", `text/calendar`) with
+apps it's shared with under Settings > Apps > Sharing (e.g. the calendar).
+Each stay, owner visits included, is one all-day **Booked** event from the
+arrival date through the checkout date, marked free (`TRANSP:TRANSPARENT`)
+so it doesn't block the day. Nothing else is shared: no names, notes or
+times, and each UID is a salted hash rather than the stay's id. Stays that
+have ended are dropped; only `horizon_days` (90) ahead are included. The
+feed is republished right after an edit, and checked at most every 15
+minutes on stay lookups (stays ending, the horizon moving on); it is only
+published when its content changes.
 
 ## Lodge card
 
@@ -56,6 +88,9 @@ It never delays or breaks the stay lookup (it runs in the background).
 | `BDH_STAYS_INSIDE_ENTITY` | `sensor.main_floor_temperature` | thermostat shown as Inside |
 | `BDH_STAYS_CARD_URL` | `vacation_mode` | URL name the card opens |
 | `assistant_on_each_stay` | on | turn the voice assistant on for each new stay (2.1+) |
+| `stay_source` | `ha_sensor` | `ha_sensor` or `app` (3.0+) |
+| `arrival_time` / `checkout_time` | `16:00` / `11:00` | filled in for new stays |
+| `horizon_days` | 90 | days ahead in the availability calendar |
 
 Settings are set on the hub's Settings page. Home Assistant is read through
 the hub's broker; the app has no network access of its own.
@@ -64,7 +99,8 @@ the hub's broker; the app has no network access of its own.
 
 Since 2.0.0 the app runs in its own container (`api_version=2`,
 `network=none`, `lifecycle=always` because the hub asks for the stay on
-every homepage request, 96 MB). It may only read the entities matching its
+every homepage request, 96 MB). Since 3.0 its stays live in the container's
+SQLite database. It may only read the entities matching its
 `ha.read` permissions (`sensor.bdl_stay_*` plus the default entities above);
 an entity set outside them reads as missing. The card link (`card_url`) is a
 hub URL name the container can't resolve, so in a container the card has no
