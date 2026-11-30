@@ -6,16 +6,19 @@ from django.core.cache import cache
 from django.test import SimpleTestCase, TestCase, override_settings
 
 from bdh_sdk import INFO, ON, WARN, Reading, Stay
-from stays import assistant, card, homepage
+from stays import assistant, availability, card, homepage, store
 
 REAL_FOLLOW = assistant.follow
 
 
 def setUpModule():
-    # Stay lookups elsewhere in these tests mustn't touch the assistant switch.
-    p = patch.object(assistant, "follow")
-    p.start()
-    unittest.addModuleCleanup(p.stop)
+    # Stay lookups elsewhere in these tests mustn't touch the assistant switch
+    # or publish the availability calendar from a background thread.
+    for p in (patch.object(assistant, "follow"),
+              patch.object(availability, "publish_async"),
+              patch.object(availability, "maybe_publish_async")):
+        p.start()
+        unittest.addModuleCleanup(p.stop)
 
 
 LODGE = timezone(timedelta(hours=-7))
@@ -299,3 +302,291 @@ class AssistantOnEachStayTests(SimpleTestCase):
             homepage.current_stay()  # same stay: no second check
         handle.assert_called_once_with(
             self.assistant.stay_key(Stay("The Smiths", datetime(2026, 11, 7, 16, tzinfo=LODGE))))
+
+
+# ---- Stays 3.0: the app's own stays -----------------------------------------
+
+from types import SimpleNamespace  # noqa: E402
+from zoneinfo import ZoneInfo  # noqa: E402
+
+from stays.models import Booking  # noqa: E402
+
+VANCOUVER = ZoneInfo("America/Vancouver")
+REAL_MAYBE_PUBLISH = availability.maybe_publish_async
+
+
+def _at(y, m, d, h=0, mi=0):
+    return datetime(y, m, d, h, mi, tzinfo=VANCOUVER)
+
+
+class StoreTests(TestCase):
+    def test_saves_a_stay_with_a_permanent_id(self):
+        b = store.save("  The   Smiths ", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        self.assertEqual(b.guest, "The Smiths")
+        stay_id = b.id
+        b = store.save("The Smith family", _at(2026, 12, 19, 16), _at(2026, 12, 21, 11), booking=b)
+        self.assertEqual(Booking.objects.get().id, stay_id)
+
+    def test_rejects_bad_stays(self):
+        cases = {
+            "blank guest": ("  ", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11)),
+            "checkout before arrival": ("Jo", _at(2026, 12, 20, 11), _at(2026, 12, 18, 16)),
+            "zero length": ("Jo", _at(2026, 12, 20, 11), _at(2026, 12, 20, 11)),
+            "too long": ("Jo", _at(2026, 1, 1, 16), _at(2026, 6, 1, 11)),
+            "long name": ("J" * 101, _at(2026, 12, 18, 16), _at(2026, 12, 20, 11)),
+        }
+        for name, args in cases.items():
+            with self.subTest(name), self.assertRaises(store.Invalid):
+                store.save(*args)
+        self.assertFalse(Booking.objects.exists())
+
+    def test_naive_times_are_a_bug_not_a_user_error(self):
+        with self.assertRaises(ValueError):
+            store.save("Jo", datetime(2026, 12, 18, 16), datetime(2026, 12, 20, 11))
+
+    def test_stays_cannot_overlap_but_can_be_back_to_back(self):
+        store.save("Smiths", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        for arrival, checkout in [
+            (_at(2026, 12, 19, 16), _at(2026, 12, 22, 11)),  # starts inside
+            (_at(2026, 12, 16, 16), _at(2026, 12, 18, 17)),  # ends inside
+            (_at(2026, 12, 17, 16), _at(2026, 12, 23, 11)),  # covers it
+            (_at(2026, 12, 18, 18), _at(2026, 12, 19, 11)),  # inside it
+        ]:
+            with self.subTest(arrival=arrival), self.assertRaisesRegex(store.Invalid, "Smiths"):
+                store.save("Joneses", arrival, checkout)
+        store.save("Joneses", _at(2026, 12, 20, 11), _at(2026, 12, 22, 11))  # same instant: fine
+        store.save("Owners", _at(2026, 12, 15, 16), _at(2026, 12, 18, 16), owner=True)
+        self.assertEqual(Booking.objects.count(), 3)
+
+    def test_editing_a_stay_doesnt_clash_with_itself(self):
+        b = store.save("Smiths", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        store.save("Smiths", _at(2026, 12, 18, 12), _at(2026, 12, 21, 11), booking=b)
+        self.assertEqual(Booking.objects.get().checkout, _at(2026, 12, 21, 11))
+
+    def test_current(self):
+        b = store.save("Smiths", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        self.assertIsNone(store.current(_at(2026, 12, 18, 15, 59)))
+        self.assertEqual(store.current(_at(2026, 12, 18, 16)), b)
+        self.assertIsNone(store.current(_at(2026, 12, 20, 11)))
+
+    @patch("stays.store.tzinfo", return_value=VANCOUVER)
+    def test_lodge_time_follows_dst(self, _tz):
+        from datetime import date, time as dtime
+        self.assertEqual(store.lodge_time(date(2026, 7, 1), dtime(16)).utcoffset(), timedelta(0))
+        self.assertEqual(store.lodge_time(date(2026, 7, 1), dtime(16)),
+                         datetime(2026, 7, 1, 16, tzinfo=VANCOUVER))
+
+
+@override_settings(BDH_STAYS_STAY_SOURCE="app")
+@patch("stays.homepage.get_entity_state")
+class AppSourceTests(TestCase):
+    def test_current_stay_comes_from_the_app(self, get):
+        now = datetime.now(timezone.utc)
+        b = store.save("Smiths", now - timedelta(hours=2), now + timedelta(days=2), owner=True)
+        stay = homepage.current_stay()
+        self.assertEqual((stay.guest, stay.owner, stay.id), ("Smiths", True, str(b.id)))
+        self.assertEqual(stay.checkout, b.checkout)
+        get.assert_not_called()
+
+    def test_no_stay(self, get):
+        now = datetime.now(timezone.utc)
+        store.save("Later", now + timedelta(days=1), now + timedelta(days=3))
+        self.assertIsNone(homepage.current_stay())
+
+    def test_key_survives_edits(self, get):
+        now = datetime.now(timezone.utc)
+        b = store.save("Smiths", now - timedelta(hours=2), now + timedelta(days=2))
+        before = assistant.stay_key(homepage.current_stay())
+        store.save("The Smith family", now - timedelta(hours=1), now + timedelta(days=3), booking=b)
+        self.assertEqual(assistant.stay_key(homepage.current_stay()), before)
+
+    def test_every_lookup_checks_the_availability_calendar(self, get):
+        homepage.current_stay()
+        availability.maybe_publish_async.assert_called()
+
+    @override_settings(BDH_STAYS_STAY_SOURCE="ha_sensor")
+    def test_default_source_still_reads_home_assistant(self, get):
+        now = datetime.now(timezone.utc)
+        store.save("Smiths", now - timedelta(hours=2), now + timedelta(days=2))
+        get.return_value = _state("none")
+        self.assertIsNone(homepage.current_stay())
+        get.assert_called_once()
+
+    @override_settings(BDH_STAYS_STAY_SOURCE="bogus")
+    def test_unknown_source_falls_back_to_home_assistant(self, get):
+        self.assertEqual(homepage.source(), homepage.SOURCE_HA)
+
+
+def _b(arrival, checkout, stay_id="11111111-1111-1111-1111-111111111111"):
+    return SimpleNamespace(id=stay_id, arrival=arrival, checkout=checkout)
+
+
+class AvailabilityFeedTests(SimpleTestCase):
+    NOW = _at(2026, 12, 10, 9)
+
+    def build(self, bookings, horizon=90):
+        return availability.build(bookings, now=self.NOW, tz=VANCOUVER, salt="s",
+                                  horizon=horizon).decode()
+
+    def test_one_free_all_day_booked_event_per_stay(self):
+        ics = self.build([_b(_at(2026, 12, 18, 16), _at(2026, 12, 20, 11))])
+        self.assertEqual(ics.count("BEGIN:VEVENT"), 1)
+        for line in ("DTSTART;VALUE=DATE:20261218", "DTEND;VALUE=DATE:20261221",
+                     "SUMMARY:Booked", "TRANSP:TRANSPARENT"):
+            self.assertIn(line + "\r\n", ics)
+        self.assertTrue(ics.endswith("END:VCALENDAR\r\n"))
+
+    def test_shares_nothing_about_the_guests(self):
+        stay_id = "abcdef01-2345-6789-abcd-ef0123456789"
+        b = _b(_at(2026, 12, 18, 16), _at(2026, 12, 20, 11), stay_id)
+        b.guest, b.notes = "Henderson family", "door code 4821"
+        ics = self.build([b])
+        for secret in ("Henderson", "4821", stay_id, stay_id.replace("-", "")):
+            self.assertNotIn(secret, ics)
+        self.assertNotIn("DESCRIPTION", ics)
+        self.assertNotIn("T16", ics)  # no times either
+
+    def test_uid_is_stable_and_salted(self):
+        b = _b(_at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        self.assertEqual(availability.uid(b.id, "s"), availability.uid(b.id, "s"))
+        self.assertNotEqual(availability.uid(b.id, "s"), availability.uid(b.id, "t"))
+
+    def test_window(self):
+        ics = self.build([
+            _b(_at(2026, 12, 1, 16), _at(2026, 12, 9, 11), "a"),    # ended yesterday: dropped
+            _b(_at(2026, 12, 8, 16), _at(2026, 12, 10, 11), "b"),   # checks out today: kept
+            _b(_at(2027, 1, 9, 16), _at(2027, 1, 12, 11), "c"),     # day 30: kept
+            _b(_at(2027, 1, 10, 16), _at(2027, 1, 12, 11), "d"),    # day 31: beyond horizon
+        ], horizon=30)
+        self.assertEqual(ics.count("BEGIN:VEVENT"), 2)
+        self.assertIn(availability.uid("b", "s"), ics)
+        self.assertIn(availability.uid("c", "s"), ics)
+
+    def test_owner_visits_and_back_to_back_stays_each_get_an_event(self):
+        ics = self.build([_b(_at(2026, 12, 18, 16), _at(2026, 12, 20, 11), "a"),
+                          _b(_at(2026, 12, 20, 16), _at(2026, 12, 22, 11), "b")])
+        self.assertEqual(ics.count("SUMMARY:Booked"), 2)
+
+    def test_digest_ignores_dtstamp(self):
+        b = [_b(_at(2026, 12, 18, 16), _at(2026, 12, 20, 11))]
+        one = availability.build(b, now=self.NOW, tz=VANCOUVER, salt="s", horizon=90)
+        two = availability.build(b, now=self.NOW + timedelta(minutes=5), tz=VANCOUVER, salt="s",
+                                 horizon=90)
+        self.assertNotEqual(one, two)
+        self.assertEqual(availability.digest(one), availability.digest(two))
+
+    @override_settings(BDH_STAYS_HORIZON_DAYS="lots")
+    def test_bad_horizon_setting_uses_the_default(self):
+        self.assertEqual(availability.horizon_days(), availability.DEFAULT_HORIZON)
+
+
+@patch("stays.availability.shares.publish")
+class AvailabilityPublishTests(TestCase):
+    def test_publishes_only_on_change(self, publish):
+        now = datetime.now(timezone.utc)
+        self.assertTrue(availability.publish())
+        self.assertFalse(availability.publish())
+        b = store.save("Smiths", now + timedelta(days=3), now + timedelta(days=5))
+        self.assertTrue(availability.publish())
+        self.assertEqual(publish.call_args[0][0], "availability")
+        self.assertIn(b"SUMMARY:Booked", publish.call_args[0][1])
+        self.assertFalse(availability.publish())
+        self.assertTrue(availability.publish(force=True))
+        self.assertEqual(publish.call_count, 3)
+
+    def test_failed_publish_is_retried(self, publish):
+        publish.side_effect = RuntimeError("broker down")
+        with self.assertRaises(RuntimeError):
+            availability.publish()
+        publish.side_effect = None
+        self.assertTrue(availability.publish())
+
+    def test_lookups_check_at_most_every_interval(self, publish):
+        with patch.object(availability, "publish_async") as run, \
+                patch.object(availability, "_last_check", None):
+            REAL_MAYBE_PUBLISH()
+            run.assert_called_once()
+            availability._last_check = __import__("time").monotonic()
+            REAL_MAYBE_PUBLISH()
+            run.assert_called_once()
+
+
+def _owner():
+    from django.contrib.auth.models import User
+    return User.objects.create_user("owner", password="pw", is_staff=True)
+
+
+@patch("stays.store.tzinfo", return_value=VANCOUVER)
+@patch("stays.views.tzinfo", return_value=VANCOUVER)
+class StaysPageTests(TestCase):
+    def setUp(self):
+        from django.urls import reverse
+        self.url = reverse("stays")
+        availability.publish_async.reset_mock()
+
+    def _post(self, **data):
+        form = {"action": "save", "guest": "Smiths", "arrival_date": "2026-12-18",
+                "arrival_time": "16:00", "checkout_date": "2026-12-20", "checkout_time": "11:00"}
+        form.update(data)
+        return self.client.post(self.url, {k: v for k, v in form.items() if v is not None})
+
+    def test_only_admins(self, *_):
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+        self.assertEqual(self._post().status_code, 403)
+        from django.contrib.auth.models import User
+        self.client.force_login(User.objects.create_user("guest", password="pw"))
+        self.assertEqual(self.client.get(self.url).status_code, 403)
+        self.assertFalse(Booking.objects.exists())
+
+    def test_add_edit_cancel(self, *_):
+        self.client.force_login(_owner())
+        page = self.client.get(self.url)
+        self.assertContains(page, "Add a stay")
+        self.assertContains(page, 'value="16:00"')
+        r = self._post(owner="on", notes="Two dogs")
+        self.assertEqual(r.status_code, 302)
+        b = Booking.objects.get()
+        self.assertEqual((b.arrival, b.checkout, b.owner, b.notes),
+                         (_at(2026, 12, 18, 16), _at(2026, 12, 20, 11), True, "Two dogs"))
+        self.assertContains(self.client.get(self.url), "Smiths")
+
+        r = self._post(id=str(b.id), guest="The Smith family", checkout_date="2026-12-21")
+        self.assertEqual(r.status_code, 302)
+        b2 = Booking.objects.get()
+        self.assertEqual((b2.id, b2.guest, b2.owner), (b.id, "The Smith family", False))
+
+        r = self.client.post(self.url, {"action": "delete", "id": str(b.id)})
+        self.assertEqual(r.status_code, 302)
+        self.assertFalse(Booking.objects.exists())
+        self.assertEqual(availability.publish_async.call_count, 3)
+
+    def test_errors_are_shown_and_nothing_saved(self, *_):
+        self.client.force_login(_owner())
+        self._post()
+        for data, msg in [({"guest": "Joneses", "arrival_date": "2026-12-19"}, "Overlaps Smiths"),
+                          ({"arrival_date": "soon"}, "Pick the arrival date"),
+                          ({"checkout_time": ""}, "Pick the checkout time")]:
+            with self.subTest(msg):
+                r = self._post(**data)
+                self.assertContains(r, msg, status_code=400)
+        self.assertEqual(Booking.objects.count(), 1)
+        self.assertEqual(availability.publish_async.call_count, 1)
+
+    def test_unknown_stay_is_404(self, *_):
+        self.client.force_login(_owner())
+        self.assertEqual(self._post(id="nope").status_code, 404)
+        self.assertEqual(self._post(id="11111111-1111-1111-1111-111111111111").status_code, 404)
+
+    def test_names_are_escaped(self, *_):
+        self.client.force_login(_owner())
+        self._post(guest="<script>x</script>")
+        self.assertNotContains(self.client.get(self.url), "<script>x</script>")
+
+
+class SpecTests(SimpleTestCase):
+    def test_tile_share_and_settings(self):
+        from stays.plugin import spec
+        self.assertEqual([t.url_name for t in spec.tiles], ["stays"])
+        self.assertEqual(spec.manifest()["shares"][0]["name"], availability.SHARE)
+        keys = {s.key for s in spec.settings}
+        self.assertTrue({"stay_source", "horizon_days", "arrival_time", "checkout_time"} <= keys)

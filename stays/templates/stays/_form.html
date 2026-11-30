@@ -1,0 +1,34 @@
+<form method="post">
+    {% csrf_token %}
+    {% if s.id %}<input type="hidden" name="id" value="{{ s.id }}">{% endif %}
+    <div class="hst-row">
+        <div class="lbl"><b>Guest</b><small>Shown on the screens' welcome.</small></div>
+        <div class="ctl"><input class="hst-in txt" name="guest" value="{{ s.guest }}" maxlength="100" required></div>
+    </div>
+    <div class="hst-row">
+        <div class="lbl"><b>Arrival</b></div>
+        <div class="ctl st-when">
+            <input class="hst-in" type="date" name="arrival_date" value="{{ s.arrival_date }}" required>
+            <input class="hst-in time" type="time" name="arrival_time" value="{{ s.arrival_time }}" required>
+        </div>
+    </div>
+    <div class="hst-row">
+        <div class="lbl"><b>Checkout</b></div>
+        <div class="ctl st-when">
+            <input class="hst-in" type="date" name="checkout_date" value="{{ s.checkout_date }}" required>
+            <input class="hst-in time" type="time" name="checkout_time" value="{{ s.checkout_time }}" required>
+        </div>
+    </div>
+    <div class="hst-row">
+        <div class="lbl"><b>Owner visit</b><small>The screens act as signed in while you're here.</small></div>
+        <div class="ctl"><label class="hst-tog"><input type="checkbox" name="owner"{% if s.owner %} checked{% endif %} aria-label="Owner visit"><span></span></label></div>
+    </div>
+    <div class="hst-row">
+        <div class="lbl" style="flex-basis:100%"><b>Notes</b><small>Only on this page.</small>
+            <textarea class="hst-in st-notes" name="notes" maxlength="2000">{{ s.notes }}</textarea></div>
+    </div>
+    <div class="st-act">
+        {% if s.id %}<button class="hst-btn ghost del" name="action" value="delete" formnovalidate data-bdh-confirm="Cancel {{ s.guest }}'s stay?" data-bdh-confirm-ok="Cancel stay">Cancel stay</button>{% endif %}
+        <button class="hst-btn" name="action" value="save">{% if s.id %}Save{% else %}Add stay{% endif %}</button>
+    </div>
+</form>

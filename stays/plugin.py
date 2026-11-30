@@ -1,14 +1,44 @@
-from bdh_sdk import PluginSpec, Setting
-from bdh_sdk.plugins import BOOL, LIFECYCLE_ALWAYS, NETWORK_NONE
+from bdh_sdk import OWNER_ONLY, PluginSpec, Setting, Tile
+from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_NONE, TIME
 
-# No tiles or pages: the app tells the hub when guests (or the owners) are
-# staying, which switches the homepage mode, and provides the lodge card.
+SHARES = (
+    {"name": "availability", "type": "text/calendar", "title": "Lodge availability"},
+)
+
+# The app tells the hub when guests (or the owners) are staying, which
+# switches the homepage mode, and provides the lodge card. Owners manage the
+# stays on its page; a "Booked" calendar of the dates is shared with other apps.
 spec = PluginSpec(
     id="stays",
     app="stays",
+    urls="stays.urls",
+    tiles=(
+        Tile(
+            title="Stays",
+            url_name="stays",
+            icon="stays/hub/icon.svg",
+            section="more",
+            subtitle="Guests & bookings",
+            order=25,
+            modes=OWNER_ONLY,
+        ),
+    ),
     stay="stays.homepage.current_stay",
     card="stays.card.lodge_card",
+    shares=SHARES,
     settings=(
+        Setting("stay_source", "Stay source", CHOICE, "ha_sensor",
+                choices=(("ha_sensor", "Home Assistant (bdl_stays sensor)"),
+                         ("app", "This app's stays")),
+                help="Where the hub gets the stay in progress. Switch to this app once "
+                     "bdl_stays is turned off."),
+        Setting("arrival_time", "Usual arrival time", TIME, "16:00",
+                help="Filled in for new stays."),
+        Setting("checkout_time", "Usual checkout time", TIME, "11:00",
+                help="Filled in for new stays."),
+        Setting("horizon_days", "Availability calendar covers", INT, 90, minimum=7,
+                maximum=730, unit="days",
+                help="How far ahead the shared \"Booked\" calendar shows stays."),
         Setting("assistant_on_each_stay", "Turn the voice assistant on for each stay", BOOL, True,
                 help="Guests can switch the screens' voice assistant off; it stays off until "
                      "someone turns it back on. On: it's turned back on when a new stay "

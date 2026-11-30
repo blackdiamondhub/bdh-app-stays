@@ -27,7 +27,7 @@ def enabled():
 
 
 def stay_key(stay):
-    return stays.key(stay.guest, stay.arrival) if stay else ""
+    return stays.key_of(stay) if stay else ""
 
 
 def follow(stay):
