@@ -444,7 +444,7 @@ class AvailabilityFeedTests(SimpleTestCase):
         for secret in ("Henderson", "4821", stay_id, stay_id.replace("-", "")):
             self.assertNotIn(secret, ics)
         self.assertNotIn("DESCRIPTION", ics)
-        self.assertNotIn("T16", ics)  # no times either
+        self.assertNotRegex(ics, r"DT(START|END)[^\r]*T\d{6}")  # no times either
 
     def test_uid_is_stable_and_salted(self):
         b = _b(_at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
