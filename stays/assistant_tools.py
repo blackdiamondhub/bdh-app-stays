@@ -1,8 +1,7 @@
-"""Assistant tools: owners list, add and cancel stays by voice or chat.
+"""Assistant tools: admins list, add and cancel stays by voice or chat.
 
-Owner-only (the ``Tool`` default): a voice session is owner mode only on a
-screen an admin is signed in on, so guests and the dashboard never see who's
-booked. Adding and cancelling ask first (``confirm``). Door PINs are secrets
+Admin-only (the ``Tool`` default): a voice session is admin only on a screen
+an admin is signed in on, so guests never see who's booked. Adding and cancelling ask first (``confirm``). Door PINs are secrets
 and are never in an answer; say "the Stays page" for those.
 """
 from __future__ import annotations

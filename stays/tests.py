@@ -79,7 +79,7 @@ class CurrentStayTests(SimpleTestCase):
 
     def test_owner_visit(self, get):
         get.return_value = _state("Owner visit", guest="Owner visit", owner=True)
-        self.assertEqual(homepage.current_stay(), Stay("Owner visit", owner=True))
+        self.assertEqual(homepage.current_stay(), Stay("Owner visit", admin=True))
 
 
 def _states(**overrides):
@@ -168,11 +168,25 @@ class HubGuestModeTests(TestCase):
     def test_hub_is_in_guest_mode_during_a_stay(self, get):
         checkout = (datetime.now(LODGE) + timedelta(days=1)).isoformat()
         get.return_value = _state("The Smiths", guest="The Smiths", checkout=checkout)
-        self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], "guest")
+        status = self.client.get("/hub/api/status/").json()
+        self.assertEqual(status["mode"], "guest")
+        self.assertTrue(status["stay"])
 
         cache.clear()
         get.return_value = _state("none")
-        self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], "dashboard")
+        status = self.client.get("/hub/api/status/").json()
+        # Between stays the screens are still guests; the stay is what changes.
+        self.assertEqual((status["mode"], status["stay"]), ("guest", ""))
+
+    @patch("stays.homepage.get_entity_state")
+    def test_owner_visit_is_an_admin_stay(self, get):
+        from django.contrib.auth.models import User
+
+        User.objects.create_user("lodge", password="pw", is_staff=True)
+        checkout = (datetime.now(LODGE) + timedelta(days=1)).isoformat()
+        get.return_value = _state("Owner visit", guest="Owner visit", owner=True, checkout=checkout)
+        with override_settings(HUB_ADMIN_STAY_USER="lodge"):
+            self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], "admin")
 
 class ManifestTests(SimpleTestCase):
     def test_hub_api_2_manifest(self):
@@ -629,14 +643,14 @@ class AssistantToolsTests(TestCase):
         with patch("stays.assistant_tools._now", return_value=self.NOW):
             return assistant_tools.run_tool(tool_id, args)
 
-    def test_owner_only_and_changes_ask_first(self, *_):
-        from bdh_sdk import DASHBOARD, GUEST
+    def test_admin_only_and_changes_ask_first(self, *_):
+        from bdh_sdk import GUEST
         from stays import assistant_tools
         from stays.plugin import spec
         self.assertEqual(spec.run_tool, "stays.assistant_tools.run_tool")
         for t in assistant_tools.tools():
             with self.subTest(t.id):
-                self.assertFalse({GUEST, DASHBOARD} & set(t.modes))
+                self.assertNotIn(GUEST, t.modes)
                 self.assertEqual(t.confirm, not t.readonly)
 
     def test_list_never_says_the_pin(self, *_):

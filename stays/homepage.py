@@ -21,7 +21,7 @@ DEFAULT_ENTITY = "sensor.bdl_stay_current"
 NO_STAY = "none"
 # HA reports these when AppDaemon hasn't (re)published the sensor. Treat them
 # as a failed lookup so the hub keeps the last known stay instead of
-# dropping a guest back to the dashboard.
+# dropping the welcome while guests are still there.
 UNKNOWN = {"unknown", "unavailable", ""}
 
 
@@ -70,7 +70,7 @@ def _from_app():
     if booking is None:
         return None
     return Stay(guest=booking.guest, arrival=booking.arrival, checkout=booking.checkout,
-                owner=booking.owner, id=str(booking.id))
+                admin=booking.owner, id=str(booking.id))
 
 
 def _missing(entity_id):
@@ -105,5 +105,6 @@ def _read():
         guest=str(attrs.get("guest") or value),
         arrival=_when(attrs.get("arrival")),
         checkout=_when(attrs.get("checkout")),
-        owner=bool(attrs.get("owner")),
+        # bdl_stays' sensor calls an owner visit "owner": an admin stay.
+        admin=bool(attrs.get("owner")),
     )

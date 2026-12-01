@@ -1,13 +1,13 @@
-from bdh_sdk import OWNER_ONLY, PluginSpec, Setting, Tile
+from bdh_sdk import ADMIN_ONLY, PluginSpec, Setting, Tile
 from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET, TIME
 
 SHARES = (
     {"name": "availability", "type": "text/calendar", "title": "Lodge availability"},
 )
 
-# The app tells the hub when guests (or the owners) are staying, which
-# switches the homepage mode, and provides the lodge card. Owners manage the
-# stays on its page; a "Booked" calendar of the dates is shared with other apps.
+# The app tells the hub when guests (or the owners) are staying (an owner
+# visit is an admin stay: the screens act as signed in) and provides the
+# lodge card. Admins manage the stays on its page; a "Booked" calendar of the dates is shared with other apps.
 spec = PluginSpec(
     id="stays",
     app="stays",
@@ -20,12 +20,12 @@ spec = PluginSpec(
             section="more",
             subtitle="Guests & bookings",
             order=25,
-            modes=OWNER_ONLY,
+            modes=ADMIN_ONLY,
         ),
     ),
     stay="stays.homepage.current_stay",
     card="stays.card.lodge_card",
-    # Owners list, add and cancel stays through the hub's assistant (owner-only tools).
+    # Admins list, add and cancel stays through the hub's assistant (admin-only tools).
     tools="stays.assistant_tools.tools",
     run_tool="stays.assistant_tools.run_tool",
     shares=SHARES,
@@ -90,7 +90,7 @@ spec = PluginSpec(
         # Turns the voice assistant back on when a new stay starts (see assistant.py).
         "assistant.control",
         # Admin-only alerts when a door PIN or heat request fails (see worker.py),
-        # also sent to the owner's phone.
+        # also sent to the admin's phone.
         "alerts",
         "notify.phone",
     ),

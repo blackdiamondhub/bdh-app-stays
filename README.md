@@ -1,15 +1,15 @@
 # bdh-app-stays
 
-Black Diamond Hub app for the lodge's **stays**. It puts the homepage in
-**guest mode** while guests are staying (or **owner mode** during an owner
-visit), keeps the list of stays on its **Stays** page, shares a "Booked"
+Black Diamond Hub app for the lodge's **stays**. It tells the hub who is
+staying, so the homepage welcomes the guests (and an owner visit is an
+**admin stay**: the screens act as signed in as admin while it lasts), keeps the list of stays on its **Stays** page, shares a "Booked"
 **availability calendar**, and provides the **lodge card** at the top of the
 homepage.
 
 ## Stays page (3.0+)
 
-Owners (hub admins) add, edit and cancel stays on the Stays tile (owner mode
-only; everyone else gets 403). A stay is a guest name, arrival and checkout
+Admins add, edit and cancel stays on the Stays tile (admin only; everyone
+else gets 403). A stay is a guest name, arrival and checkout
 (lodge time; new stays start at the `arrival_time` / `checkout_time`
 settings, 16:00 / 11:00), an owner-visit flag and private notes. Stays can't
 overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
@@ -22,7 +22,7 @@ then deleted; otherwise it is deleted at once.
 ## Door PINs and heat (3.0.0b2+)
 
 Both are **off by default** (`pin_provider` and `modes_provider` = `none`):
-installing or upgrading never touches the doors or the heat until an owner
+installing or upgrading never touches the doors or the heat until an admin
 switches them on. With both off the engine does nothing. They replace the
 door-PIN and preheat/vacation halves of the `appdaemon-bdl-stays` app; turn
 those off there before turning them on here.
@@ -61,7 +61,7 @@ touches bdl_modes operations it started, and an owner's manual change wins.
 **Failures** (Access create/update, Access delete, PIN conflict, preheat,
 vacation, withdrawing a preheat) raise one admins-only hub alert per stay and
 kind until it recovers, and show as the stay's last error on the Stays page.
-The same failure is also sent to the owner's phone (`notify.phone`), if a
+The same failure is also sent to the admin's phone (`notify.phone`), if a
 topic is set on the hub's Settings › Phone notifications page.
 
 If a provider is switched on but missing its token or URL it is treated as
@@ -83,7 +83,9 @@ without undoing their visitor or preheat.
 - `app`: the stay on the Stays page whose arrival <= now < checkout, with its
   UUID as the stay `id`.
 
-The hub only gets the name, times, owner flag and id; door PINs are never
+An owner visit (the `owner` attribute, or the Owner visit box on the Stays
+page) is reported to the hub as an admin stay (`Stay.admin`). The hub only
+gets the name, times, admin flag and id; door PINs are never
 passed on, because the homepage is a kiosk. Switch to `app` once bdl_stays
 is turned off.
 
@@ -132,8 +134,8 @@ It never delays or breaks the stay lookup (it runs in the background).
 ## Stays by voice or chat (3.0.0b4+)
 
 The hub's assistant can `list_stays`, `add_stay` and `cancel_stay`. The tools
-are owner-only: a voice session gets them only on a screen an admin is
-signed in on (or an owner chat/MCP session), never guests or the dashboard.
+are admin-only: a voice session gets them only on a screen an admin is
+signed in on (or an admin chat/MCP session), never guests.
 Adding and cancelling ask first. They follow the Stays page's rules (no
 overlaps, usual arrival/checkout times when none is given) and never say a
 door PIN. The hub's assistant allowlist (Settings › Location › Assistant) must
