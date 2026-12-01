@@ -129,6 +129,16 @@ a name. The very first run just records the stay in progress; a stay ending
 changes nothing. If the call fails it is tried again when the app restarts.
 It never delays or breaks the stay lookup (it runs in the background).
 
+## Stays by voice or chat (3.0.0b4+)
+
+The hub's assistant can `list_stays`, `add_stay` and `cancel_stay`. The tools
+are owner-only: a voice session gets them only on a screen an admin is
+signed in on (or an owner chat/MCP session), never guests or the dashboard.
+Adding and cancelling ask first. They follow the Stays page's rules (no
+overlaps, usual arrival/checkout times when none is given) and never say a
+door PIN. The hub's assistant allowlist (Settings › Location › Assistant) must
+include Stays.
+
 ## Settings
 
 | Setting | Default | |
