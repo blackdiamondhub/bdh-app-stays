@@ -618,6 +618,66 @@ class SpecTests(SimpleTestCase):
             self.assertEqual(by_key[key].type, "secret", key)
 
 
+@patch("stays.availability.publish_async")
+@patch("stays.store.tzinfo", return_value=VANCOUVER)
+@patch("stays.assistant_tools.tzinfo", return_value=VANCOUVER)
+class AssistantToolsTests(TestCase):
+    NOW = _at(2026, 12, 1, 9)
+
+    def run_tool(self, tool_id, **args):
+        from stays import assistant_tools
+        with patch("stays.assistant_tools._now", return_value=self.NOW):
+            return assistant_tools.run_tool(tool_id, args)
+
+    def test_owner_only_and_changes_ask_first(self, *_):
+        from bdh_sdk import DASHBOARD, GUEST
+        from stays import assistant_tools
+        from stays.plugin import spec
+        self.assertEqual(spec.run_tool, "stays.assistant_tools.run_tool")
+        for t in assistant_tools.tools():
+            with self.subTest(t.id):
+                self.assertFalse({GUEST, DASHBOARD} & set(t.modes))
+                self.assertEqual(t.confirm, not t.readonly)
+
+    def test_list_never_says_the_pin(self, *_):
+        import json
+        b = store.save("Smiths", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        Booking.objects.filter(id=b.id).update(pin="482913")
+        store.save("Old", _at(2026, 11, 20, 16), _at(2026, 11, 22, 11))
+        out = self.run_tool("list_stays")
+        self.assertEqual(out["today"], "2026-12-01")
+        self.assertEqual([s["guest"] for s in out["stays"]], ["Smiths"])
+        self.assertEqual(out["stays"][0]["id"], str(b.id))
+        self.assertNotIn("482913", json.dumps(out))
+
+    def test_add_uses_usual_times_and_page_rules(self, *_):
+        from bdh_sdk.tools import ToolError
+        out = self.run_tool("add_stay", guest="Smiths", arrival_date="2026-12-18",
+                            checkout_date="2026-12-20")
+        b = Booking.objects.get()
+        self.assertEqual((b.arrival, b.checkout), (_at(2026, 12, 18, 16), _at(2026, 12, 20, 11)))
+        self.assertIn("2 nights", out)
+        for args in [
+            {"guest": "Joneses", "arrival_date": "2026-12-19", "checkout_date": "2026-12-21"},  # overlap
+            {"guest": "Jo", "arrival_date": "Dec 22", "checkout_date": "2026-12-24"},
+            {"guest": "Jo", "arrival_date": "2026-12-22", "checkout_date": "2026-12-24",
+             "arrival_time": "4pm"},
+            {"guest": "Jo", "arrival_date": "2026-11-02", "checkout_date": "2026-11-04"},  # past
+        ]:
+            with self.subTest(args), self.assertRaises(ToolError):
+                self.run_tool("add_stay", **args)
+        self.assertEqual(Booking.objects.count(), 1)
+
+    def test_cancel(self, *_):
+        from bdh_sdk.tools import ToolError
+        b = store.save("Smiths", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        old = store.save("Old", _at(2026, 11, 20, 16), _at(2026, 11, 22, 11))
+        for bad in ("nope", str(old.id), "00000000-0000-0000-0000-000000000000"):
+            with self.subTest(bad), self.assertRaises(ToolError):
+                self.run_tool("cancel_stay", stay_id=bad)
+        self.assertIn("Smiths", self.run_tool("cancel_stay", stay_id=str(b.id)))
+        self.assertFalse(Booking.objects.filter(id=b.id).exists())
+
 # ------------------------------------------------------- door PINs and heat
 from stays import engine, worker  # noqa: E402
 from stays.test_engine import FakeAccess, FakeModes  # noqa: E402

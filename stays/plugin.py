@@ -25,6 +25,9 @@ spec = PluginSpec(
     ),
     stay="stays.homepage.current_stay",
     card="stays.card.lodge_card",
+    # Owners list, add and cancel stays through the hub's assistant (owner-only tools).
+    tools="stays.assistant_tools.tools",
+    run_tool="stays.assistant_tools.run_tool",
     shares=SHARES,
     settings=(
         Setting("stay_source", "Stay source", CHOICE, "ha_sensor",
