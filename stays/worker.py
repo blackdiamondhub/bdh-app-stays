@@ -139,18 +139,25 @@ class DbStore:
             Q(checkout__gte=since) | ~Q(access_visitor_id="") | Q(cancelled__isnull=False))
         return [to_record(b) for b in rows]
 
-    def save(self, rec):
+    def get(self, stay_id):
+        from .models import Booking
+
+        b = Booking.all_objects.filter(id=stay_id).first()
+        return to_record(b) if b is not None else None
+
+    def save(self, rec, keys):
         from .models import Booking
 
         values = {}
-        for key, field in ENGINE_FIELDS.items():
+        for key in keys:
             value = rec.get(key)
             if key in NULLABLE:
                 value = value or ""
-            values[field] = value
-        values["errors"] = values["errors"] or {}
-        values["alerted"] = values["alerted"] or []
-        values["modes"] = values["modes"] or {}
+            elif key in ("errors", "modes"):
+                value = value or {}
+            elif key == "notified":
+                value = value or []
+            values[ENGINE_FIELDS[key]] = value
         Booking.all_objects.filter(id=rec["id"]).update(**values)
 
     def finalize(self, stay_id):
@@ -201,11 +208,11 @@ def tick():
 
 
 def needs_cleanup(booking):
-    """A stay being cancelled still has a visitor or a preheat to undo."""
-    if pin_provider() != "none" and booking.access_visitor_id:
-        return True
-    p = (booking.modes or {}).get("preheat")
-    return modes_provider() != "none" and bool(p and p.get("owned") and not p.get("withdrawn"))
+    """Whether a stay being cancelled must wait for the engine (kept hidden,
+    ``cancelled``) rather than go now. Whenever a provider is on: besides a
+    visitor or preheat already made, a tick may be creating one right now
+    (it calls Access and bdl_modes without holding the lock)."""
+    return providers_on()
 
 
 # -------------------------------------------------------------------- thread

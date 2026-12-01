@@ -3,7 +3,7 @@ from datetime import datetime, time, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from django.core.cache import cache
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 
 from bdh_sdk import INFO, ON, WARN, Reading, Stay
 from stays import assistant, availability, card, homepage, store
@@ -691,9 +691,17 @@ class EngineDbTests(TestCase):
         self.assertEqual(self.access.visitors, {})
         self.assertEqual(Booking.all_objects.count(), 0)
 
-    def test_cancel_with_nothing_to_undo_deletes_at_once(self):
+    def test_cancel_with_providers_off_deletes_at_once(self):
+        with _settings():
+            store.cancel(self.b)
+        self.assertEqual(Booking.all_objects.count(), 0)
+
+    def test_cancel_without_a_visitor_goes_on_the_next_tick(self):
         with _settings(**PINS_ON):
-            store.cancel(self.b)                        # no visitor yet
+            store.cancel(self.b)                        # a tick may be creating one
+        self.assertFalse(Booking.objects.exists())
+        self.tick()
+        self.assertEqual(self.access.calls, [])
         self.assertEqual(Booking.all_objects.count(), 0)
 
     def test_cancelled_stay_is_not_the_current_stay(self):
@@ -750,6 +758,63 @@ class EngineDbTests(TestCase):
         self.assertTrue(worker.should_start(["/x/bdh_sdk/runtime/__main__.py"]))
         with patch.dict("os.environ", {"BDH_STAYS_ENGINE": "off"}):
             self.assertFalse(worker.should_start(["/x/bdh_sdk/runtime/__main__.py"]))
+
+
+class EngineLockTests(TransactionTestCase):
+    """Ticks never hold the lock across Access/bdl_modes calls."""
+
+    setUp = EngineDbTests.setUp
+    tick = EngineDbTests.tick
+
+    def test_page_pin_action_does_not_wait_on_a_slow_tick(self):
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        access = self.access
+
+        def slow_find(keyword, marker):
+            entered.set()
+            release.wait(10)                            # Access console hanging
+            return None
+
+        access.find_visitor = slow_find
+        at = self.now.timestamp()
+        results = []
+
+        def run_tick():
+            from django.db import connection
+            try:
+                results.append(worker.make_engine(access, None, clock=lambda: at).tick())
+            finally:
+                connection.close()
+
+        t = threading.Thread(target=run_tick)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            done = threading.Event()
+
+            def page():
+                from django.db import connection
+                try:
+                    worker.make_engine().set_pin(str(self.b.id), "97531")
+                    done.set()
+                finally:
+                    connection.close()
+
+            p = threading.Thread(target=page)
+            p.start()
+            p.join(3)
+            self.assertTrue(done.is_set(), "set_pin waited on the tick")
+        finally:
+            release.set()
+            t.join(10)
+        self.assertEqual(results, [True])
+        b = Booking.objects.get()
+        # The tick generated a PIN before the page set one: the page's wins.
+        self.assertEqual((b.pin, b.pin_source, b.access_visitor_id), ("97531", "manual", "v1"))
+        self.tick()
+        self.assertEqual(self.access.visitors["v1"]["pin"], "97531")
 
 
 from stays.access import AccessError  # noqa: E402

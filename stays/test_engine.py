@@ -434,6 +434,65 @@ class AccessLifecycleTests(Base):
         self.assertEqual(self.access.calls, [])
         self.assertEqual(self.modes.cmds, [])
 
+    def test_no_visitor_once_access_has_ended(self):
+        # Checked out 1.5 h ago (access ended 30 min ago, cleanup not due yet)
+        # and never got a PIN: nothing to create, and no "None" PIN pushed.
+        self.use_modes = False
+        self.e = self.make()
+        self.add(arrival=ts(11, 28, 16), checkout=ts(12, 1, 10, 30))
+        self.tick(ts(12, 1, 12))
+        self.assertEqual(self.access.calls, [])
+        self.assertEqual((self.stay()["pin"], self.stay()["access_status"]), ("", "expired"))
+        self.assertEqual(self.notes, [])
+
+    def test_door_lookup_failure_costs_one_call_per_tick(self):
+        self.use_modes = False
+        self.e = self.make()
+        lookups = []
+
+        def down():
+            lookups.append(1)
+            raise AccessError("GET /doors: timed out", code="TIMEOUT")
+
+        self.access.resources = down
+        self.add()
+        self.add("u2", "Smith", ts(12, 12, 16), ts(12, 14, 11))
+        self.tick(ts(12, 10))
+        self.assertEqual(len(lookups), 1)
+        self.assertEqual([self.stay(s)["access_status"] for s in ("u1", "u2")],
+                         ["error", "error"])
+        self.tick()
+        self.assertEqual(len(lookups), 2)
+
+    def test_tick_does_not_hold_the_lock_across_access_calls(self):
+        import threading
+
+        self.use_modes = False
+        self.e = self.make()
+        self.add()
+        entered, release = threading.Event(), threading.Event()
+
+        def slow_find(keyword, marker):
+            entered.set()
+            release.wait(10)
+            return None
+
+        self.access.find_visitor = slow_find
+        self.clock.t = ts(12, 10)
+        t = threading.Thread(target=self.e.tick)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            got = engine.LOCK.acquire(timeout=2)
+            self.assertTrue(got, "tick held the lock while waiting on Access")
+            engine.LOCK.release()
+            self.make().set_pin("u1", "97531")        # the page, mid-tick
+        finally:
+            release.set()
+            t.join(10)
+        self.assertEqual(self.e.pin_of(self.stay()), ("97531", "manual"))
+        self.assertEqual(self.access.visitors[self.stay()["visitor_id"]]["pin"], "97531")
+
 
 # -------------------------------------------------------------------- modes
 class ModesTests(Base):

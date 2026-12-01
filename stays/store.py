@@ -97,11 +97,12 @@ def save(guest, arrival, checkout, *, owner=False, notes="", booking=None):
 
 
 def cancel(booking):
-    """Cancels a stay. One with a door visitor or preheat still to undo stays
-    hidden (``cancelled``) until the engine has undone them; others go now."""
+    """Cancels a stay. While a provider is on, the stay is hidden at once
+    (``cancelled``) and deleted by the engine once its visitor and preheat are
+    undone; otherwise it goes now."""
     from . import engine, worker
 
-    # Not in the middle of a tick, which might be creating its visitor.
+    # Held only around database writes (never across a tick's network calls).
     with engine.LOCK, transaction.atomic():
         fresh = Booking.objects.filter(id=booking.id).first()
         if fresh is None:

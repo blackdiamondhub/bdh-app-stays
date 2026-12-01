@@ -54,9 +54,17 @@ REMARKS = "stays:%s (managed by the Stays app)"
 REQUEST_PREFIX = "stays"
 MIN_PIN, MAX_PIN = 4, 8
 
-# The engine thread and the Stays page's PIN actions read and write the same
-# stays; one at a time.
+# Guards reading and writing stays (the engine thread vs. the Stays page). It
+# is only ever held around database reads/writes, never across a call to
+# Access or bdl_modes, so a page action never waits on a slow console.
 LOCK = threading.RLock()
+
+# Who writes what: the engine only its own fields; the page the stay itself
+# and the PIN. The engine writes the PIN only if the page hasn't changed it
+# since the engine read it.
+ENGINE_KEYS = ("visitor_id", "access_status", "synced", "synced_pin", "last_error", "errors",
+               "notified", "modes")
+PIN_KEYS = ("pin", "pin_source")
 
 
 class Invalid(ValueError):
@@ -124,9 +132,14 @@ class MemoryStore:
     def load(self):
         return copy.deepcopy(list(self.recs.values()))
 
-    def save(self, rec):
-        if rec["id"] in self.recs:
-            self.recs[rec["id"]] = copy.deepcopy(rec)
+    def get(self, stay_id):
+        rec = self.recs.get(stay_id)
+        return copy.deepcopy(rec) if rec is not None else None
+
+    def save(self, rec, keys):
+        cur = self.recs.get(rec["id"])
+        if cur is not None:
+            cur.update({k: copy.deepcopy(rec.get(k)) for k in keys})
 
     def finalize(self, stay_id):
         self.recs.pop(stay_id, None)
@@ -147,7 +160,8 @@ def record(stay_id, guest, arrival, checkout, owner=False, cancelled=False, **en
 class Engine:
     def __init__(self, store, access=None, modes=None, tz=dt.timezone.utc, clock=time.time,
                  config=None, rng=None, notify=None, recover=None):
-        """store:   load() -> [record], save(record), finalize(stay_id)
+        """store:   load() -> [record], get(stay_id) -> record or None,
+                 save(record, keys) (writes only ``keys``), finalize(stay_id)
         access:  access.AccessClient or None (door PINs off)
         modes:   object with status() -> dict and command(cmd, **data) ->
                  dict, raising on failure; or None (heat off)
@@ -160,6 +174,8 @@ class Engine:
         self.cfg.update(config or {})
         self.notify, self.recover = notify, recover
         self.recs = []
+        self._loaded_pin = {}
+        self._resources = None
 
     @property
     def idle(self):
@@ -234,31 +250,68 @@ class Engine:
 
     # ----------------------------------------------------------------- tick
     def tick(self):
-        """One pass over the stays. False if there's nothing to do (no providers)."""
+        """One pass over the stays. False if there's nothing to do (no providers).
+
+        The stays are read under LOCK, the calls to Access and bdl_modes are
+        made without it, and each stay's result is written back under LOCK
+        (see ``_commit``)."""
         if self.idle:
             return False
+        now = self.clock()
         with LOCK:
-            now = self.clock()
             self.recs = self.store.load()
-            before = {r["id"]: copy.deepcopy(r) for r in self.recs}
-            by_arrival = sorted(self.recs, key=lambda x: x["arrival"])
-            if self.access is not None:
-                for r in by_arrival:
-                    if not r.get("cancelled"):
-                        self._ensure_pin(r, now)
-                for r in by_arrival:
-                    self._reconcile_access(r, now)
-            if self.modes is not None:
-                self._modes_pass(now)
-            for r in self.recs:
-                if r.get("cancelled") and self._clean(r):
-                    for kind in list(r.get("notified") or ()):
-                        self._recovered(r, kind)
+        self._loaded_pin = {r["id"]: (r.get("pin"), r.get("pin_source")) for r in self.recs}
+        self._resources = None
+        before = {r["id"]: copy.deepcopy(r) for r in self.recs}
+        by_arrival = sorted(self.recs, key=lambda x: x["arrival"])
+        if self.access is not None:
+            for r in by_arrival:
+                if not r.get("cancelled"):
+                    self._ensure_pin(r, now)
+            for r in by_arrival:
+                self._reconcile_access(r, now)
+        if self.modes is not None:
+            self._modes_pass(now)
+        for r in self.recs:
+            if r.get("cancelled") and self._clean(r):
+                with LOCK:
                     self.store.finalize(r["id"])
-                    log.info("%s: cancelled stay cleaned up", self._label(r))
-                elif r != before.get(r["id"]):
-                    self.store.save(r)
+                for kind in list(r.get("notified") or ()):
+                    self._recovered(r, kind)
+                log.info("%s: cancelled stay cleaned up", self._label(r))
+            elif r != before.get(r["id"]):
+                self._commit(r)
+        return True
+
+    def _commit(self, r):
+        """Writes the engine's fields of ``r``, and its PIN unless the page
+        changed the PIN since this tick read it (then the page's PIN is kept
+        and pushed next tick). False if the stay is gone."""
+        with LOCK:
+            cur = self.store.get(r["id"])
+            if cur is None:
+                return False
+            keys = list(ENGINE_KEYS)
+            if (cur.get("pin"), cur.get("pin_source")) == self._loaded_pin.get(r["id"]):
+                keys += PIN_KEYS
+            else:
+                r["pin"], r["pin_source"] = cur.get("pin"), cur.get("pin_source")
+            self.store.save(r, keys)
+            self._loaded_pin[r["id"]] = (r.get("pin"), r.get("pin_source"))
             return True
+
+    def _access_resources(self):
+        """The visitors' doors, looked up once per tick (a failure too, so an
+        outage costs one timeout per tick rather than one per stay)."""
+        if self._resources is None:
+            try:
+                self._resources = ("ok", self.access.resources())
+            except Exception as exc:  # noqa: BLE001
+                self._resources = ("error", exc)
+        state, value = self._resources
+        if state == "error":
+            raise value
+        return value
 
     def _clean(self, r):
         """A cancelled stay has nothing left in Access or bdl_modes."""
@@ -301,6 +354,11 @@ class Engine:
             if now < due and not r.get("visitor_id"):
                 r["access_status"] = "scheduled"
                 return
+            if now >= access_end and not r.get("visitor_id"):
+                # Access is over: never create a visitor just to delete it.
+                r["access_status"] = "expired"
+                self._ok(r, "access", "pin_conflict")
+                return
             self._push_visitor(r, now)
             r["access_status"] = "active"
             self._ok(r, "access")
@@ -314,7 +372,7 @@ class Engine:
             self._fail(r, kind, msg)
 
     def _push_visitor(self, r, now):
-        f = self._visitor_fields(r, self.access.resources())
+        f = self._visitor_fields(r, self._access_resources())
         fp = fingerprint(f)
         args = (f["first_name"], f["last_name"], f["start"], f["end"], f["resources"],
                 f["remarks"])
@@ -328,7 +386,7 @@ class Engine:
                 log.info("%s: visitor created", self._label(r))
                 r["synced"] = fp
             r["visitor_id"], r["synced_pin"] = vid, None
-            self.store.save(r)      # crash-safe: never create twice
+            self._commit(r)         # crash-safe: never create twice
         if r["synced"] != fp:
             try:
                 self.access.update_visitor(r["visitor_id"], *args)
@@ -338,11 +396,13 @@ class Engine:
                 log.warning("%s: visitor vanished from Access, recreating", self._label(r))
                 r["visitor_id"] = self.access.create_visitor(*args)
                 r["synced_pin"] = None
-                self.store.save(r)
+                self._commit(r)
             r["synced"] = fp
             log.info("%s: visitor updated", self._label(r))
         for _ in range(3):
             pin, source = self.pin_of(r)
+            if not pin:
+                return              # no PIN to give yet (e.g. access already over)
             if r.get("synced_pin") == fingerprint(pin):
                 return
             try:
@@ -536,7 +596,7 @@ class Engine:
                     raise Invalid(err)
                 r["pin"], r["pin_source"] = pin, "manual"
                 log.info("%s: PIN set (%s)", self._label(r), mask(pin))
-            self.store.save(r)
+            self.store.save(r, PIN_KEYS)
             return r
 
     def regenerate_pin(self, stay_id):
@@ -548,5 +608,5 @@ class Engine:
                 raise Invalid("Owner visits don't get a door PIN.")
             r["pin"], r["pin_source"] = self._new_auto_pin(r, now), "auto"
             log.info("%s: PIN regenerated", self._label(r))
-            self.store.save(r)
+            self.store.save(r, PIN_KEYS)
             return r

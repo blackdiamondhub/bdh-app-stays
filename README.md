@@ -14,9 +14,10 @@ only; everyone else gets 403). A stay is a guest name, arrival and checkout
 settings, 16:00 / 11:00), an owner-visit flag and private notes. Stays can't
 overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
 other apps see the same stay after its name or dates are edited. Cancelling a
-stay hides it at once everywhere (page, hook, availability calendar); if it
-still has an Access visitor or a preheat to undo, the row is kept (marked
-cancelled) until the engine has cleaned up, then deleted.
+stay hides it at once everywhere (page, hook, availability calendar). While
+door PINs or heat are on, the row is kept (marked cancelled) until the engine
+has removed its visitor and withdrawn its preheat (usually the next tick),
+then deleted; otherwise it is deleted at once.
 
 ## Door PINs and heat (3.0.0b2+)
 
@@ -49,7 +50,8 @@ developer API:
   Access have digit runs masked.
 
 **Heat** (`modes_provider` = `bdl_modes`), via the bdl_modes AppDaemon API
-(`modes_url`, `modes_api_key`), same rules as bdl_stays: preheat the next
+(`modes_url`, e.g. `http://192.168.10.217:5050/api/appdaemon/bdl_modes` at
+the lodge, and `modes_api_key`), same rules as bdl_stays: preheat the next
 arrival within 48 h (stable request ids, `update_arrival` when it moves),
 vacation an hour after checkout unless the next arrival is within 24 h (skipped
 if more than 12 h late), and a cancelled stay's preheat is withdrawn (cancel,
