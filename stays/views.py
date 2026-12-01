@@ -10,13 +10,23 @@ from django.http import Http404
 from django.shortcuts import redirect, render
 from django.urls import reverse
 
-from . import availability, homepage, store
+from . import availability, engine, homepage, store, worker
 from .models import Booking
 
 NOTES = {
     "added": "Stay added.",
     "saved": "Stay saved.",
     "removed": "Stay cancelled.",
+    "pin": "Door PIN changed.",
+}
+ACCESS_STATUS = {
+    "scheduled": "Access visitor not created yet",
+    "active": "Set in UniFi Access",
+    "expired": "Expired",
+    "removed": "Removed from UniFi Access",
+    "error": "UniFi Access problem",
+    "owner": "Owner visit: no PIN",
+    "": "Not in UniFi Access yet",
 }
 PAST_DAYS = 30
 
@@ -43,7 +53,7 @@ def _parse(post, prefix):
     return store.lodge_time(day, at)
 
 
-def _row(b, now, tz):
+def _row(b, now, tz, pins_on=False):
     arrival, checkout = b.arrival.astimezone(tz), b.checkout.astimezone(tz)
     if b.checkout <= now:
         when = "past"
@@ -58,7 +68,23 @@ def _row(b, now, tz):
         "arrival_label": f"{arrival:%a %b} {arrival.day}, {arrival:%H:%M}",
         "checkout_label": f"{checkout:%a %b} {checkout.day}, {checkout:%H:%M}",
         "nights": (checkout.date() - arrival.date()).days,
+        # Admins only (this page): the PIN is shown masked with a reveal.
+        "door": pins_on and not b.owner,
+        "pin": b.pin, "pin_source": b.pin_source,
+        "access_status": ACCESS_STATUS.get(b.access_status, b.access_status),
+        "last_error": b.last_error,
     }
+
+
+def _pin_action(action, booking, post):
+    if worker.pin_provider() == "none":
+        raise engine.Invalid("Door PINs are off (see the app's settings).")
+    eng = worker.make_engine()
+    if action == "regenerate_pin":
+        eng.regenerate_pin(booking.id)
+    else:
+        eng.set_pin(booking.id, post.get("pin", ""))
+    worker.poke()
 
 
 @admin_required
@@ -73,10 +99,17 @@ def stays_page(request):
             if booking is None:
                 raise Http404
         if action == "delete" and booking:
-            booking.delete()
+            store.cancel(booking)
             availability.publish_async()
             return redirect(reverse("stays") + "?ok=removed")
-        if action == "save":
+        if action in ("regenerate_pin", "set_pin") and booking:
+            try:
+                _pin_action(action, booking, request.POST)
+            except engine.Invalid as exc:
+                error, open_id = str(exc), stay_id
+            else:
+                return redirect(reverse("stays") + "?ok=pin")
+        elif action == "save":
             try:
                 saved = store.save(
                     request.POST.get("guest", ""),
@@ -92,7 +125,8 @@ def stays_page(request):
             return redirect("stays")
 
     now, tz = datetime.now(timezone.utc), tzinfo()
-    rows = [_row(b, now, tz) for b in Booking.objects.filter(
+    pins_on = worker.pin_provider() != "none"
+    rows = [_row(b, now, tz, pins_on) for b in Booking.objects.filter(
         checkout__gte=now - timedelta(days=PAST_DAYS)).order_by("arrival")]
     if posted is not None and open_id != "new":
         for row in rows:
@@ -116,6 +150,7 @@ def stays_page(request):
         "ok": NOTES.get(request.GET.get("ok", "")),
         "from_ha": homepage.source() == homepage.SOURCE_HA,
         "past_days": PAST_DAYS,
+        "pins_on": pins_on,
     }, status=400 if error else 200)
 
 

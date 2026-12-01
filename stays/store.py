@@ -85,8 +85,35 @@ def save(guest, arrival, checkout, *, owner=False, notes="", booking=None):
         if clash:
             raise Invalid(
                 f"Overlaps {clash.guest} ({short_date(clash.arrival)} – {short_date(clash.checkout)}).")
+        new = booking is None
         booking = booking or Booking()
         booking.guest, booking.arrival, booking.checkout = guest, arrival, checkout
         booking.owner, booking.notes = bool(owner), notes
-        booking.save()
+        # Only the fields edited here: the engine writes the others meanwhile.
+        booking.save(update_fields=None if new else
+                     ["guest", "arrival", "checkout", "owner", "notes", "updated"])
+    _poke()
     return booking
+
+
+def cancel(booking):
+    """Cancels a stay. One with a door visitor or preheat still to undo stays
+    hidden (``cancelled``) until the engine has undone them; others go now."""
+    from . import engine, worker
+
+    # Not in the middle of a tick, which might be creating its visitor.
+    with engine.LOCK, transaction.atomic():
+        fresh = Booking.objects.filter(id=booking.id).first()
+        if fresh is None:
+            return
+        if worker.needs_cleanup(fresh):
+            Booking.all_objects.filter(id=fresh.id).update(cancelled=_now())
+        else:
+            fresh.delete()
+    _poke()
+
+
+def _poke():
+    from . import worker
+
+    worker.poke()

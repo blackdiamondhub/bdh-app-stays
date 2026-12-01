@@ -8,7 +8,7 @@ import logging
 from datetime import datetime
 
 from bdh_sdk import Stay
-from bdh_sdk.ha import get_entity_state
+from bdh_sdk.ha import get_all_states, get_entity_state
 from bdh_sdk.settings import app_setting
 
 from . import assistant
@@ -73,9 +73,25 @@ def _from_app():
                 owner=booking.owner, id=str(booking.id))
 
 
+def _missing(entity_id):
+    """True only when Home Assistant answered and doesn't have the entity
+    (``get_entity_state`` returns None for that and for a failed call alike;
+    ``get_all_states`` raises when the call fails)."""
+    try:
+        states = get_all_states()
+    except Exception:  # noqa: BLE001 - HA or the broker failed: not "missing"
+        return False
+    if not isinstance(states, list):
+        return False
+    return not any(isinstance(s, dict) and s.get("entity_id") == entity_id for s in states)
+
+
 def _read():
     entity_id = entity()
     state = get_entity_state(entity_id)
+    if state is None and _missing(entity_id):
+        # No such sensor (e.g. no bdl_stays AppDaemon app on this hub): no stay.
+        return None
     if not isinstance(state, dict):
         raise RuntimeError(f"couldn't read {entity_id} from Home Assistant")
     value = state.get("state")

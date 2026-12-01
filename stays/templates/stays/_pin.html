@@ -1,0 +1,19 @@
+<div class="st-pin">
+    <div class="hst-row">
+        <div class="lbl"><b>Door PIN</b><small>{{ s.access_status }}{% if s.pin_source == "manual" %} · set by you{% endif %}</small>
+            {% if s.last_error %}<small class="err">{{ s.last_error }}</small>{% endif %}</div>
+        <div class="ctl">
+            {% if s.pin %}<details class="reveal"><summary>•••• Show</summary><span class="code">{{ s.pin }}</span></details>{% else %}<span class="st-tag">Not yet</span>{% endif %}
+        </div>
+    </div>
+    <form method="post" class="hst-row">
+        {% csrf_token %}
+        <input type="hidden" name="id" value="{{ s.id }}">
+        <div class="lbl"><b>Change PIN</b><small>4–8 digits. Leave empty to go back to a generated PIN.</small></div>
+        <div class="ctl">
+            <input class="hst-in" name="pin" inputmode="numeric" autocomplete="off" maxlength="8" pattern="[0-9]{4,8}" aria-label="New door PIN">
+            <button class="hst-btn ghost" name="action" value="set_pin">Set PIN</button>
+            <button class="hst-btn ghost" name="action" value="regenerate_pin" formnovalidate data-bdh-confirm="Give {{ s.guest }} a new door PIN?" data-bdh-confirm-ok="New PIN">Regenerate</button>
+        </div>
+    </form>
+</div>

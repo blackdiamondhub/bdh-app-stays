@@ -14,7 +14,55 @@ only; everyone else gets 403). A stay is a guest name, arrival and checkout
 settings, 16:00 / 11:00), an owner-visit flag and private notes. Stays can't
 overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
 other apps see the same stay after its name or dates are edited. Cancelling a
-stay deletes it. Door PINs and preheat come in later betas.
+stay hides it at once everywhere (page, hook, availability calendar); if it
+still has an Access visitor or a preheat to undo, the row is kept (marked
+cancelled) until the engine has cleaned up, then deleted.
+
+## Door PINs and heat (3.0.0b2+)
+
+Both are **off by default** (`pin_provider` and `modes_provider` = `none`):
+installing or upgrading never touches the doors or the heat until an owner
+switches them on. With both off the engine does nothing. They replace the
+door-PIN and preheat/vacation halves of the `appdaemon-bdl-stays` app; turn
+those off there before turning them on here.
+
+A background engine runs every 60 s (and right after a stay is saved or
+cancelled). Its state lives in the app's database, so it picks up where it
+left off after a restart, and every step is idempotent.
+
+**Door PINs** (`pin_provider` = `unifi_access`), via the UniFi Access
+developer API:
+
+- Each guest stay gets a PIN once, kept on the stay: `pin_length` digits,
+  never trivial (1234, 1111, 1212…), never in `pin_blocklist`, never another
+  stay's PIN. Owner visits get no PIN.
+- The Stays page shows each upcoming stay's PIN masked, with **Show**,
+  **Set PIN** (an owner's PIN, 4–8 digits, same rules; empty goes back to a
+  generated PIN) and **Regenerate**. A manual PIN wins over the generated one.
+- An Access visitor (name = guest, remarks `stays:<stay id>`) is created
+  `create_days_before` (14) days before arrival, valid from arrival −
+  `early_access_hours` (2) to checkout + `late_access_hours` (1) on the
+  `door_names` doors. It's updated when the stay changes, recreated if it is
+  deleted in Access, re-adopted by its remarks after a lost write, and deleted
+  an hour after access ends or when the stay is cancelled.
+- PINs are never logged, alerted, passed to the hub, or shared; errors from
+  Access have digit runs masked.
+
+**Heat** (`modes_provider` = `bdl_modes`), via the bdl_modes AppDaemon API
+(`modes_url`, `modes_api_key`), same rules as bdl_stays: preheat the next
+arrival within 48 h (stable request ids, `update_arrival` when it moves),
+vacation an hour after checkout unless the next arrival is within 24 h (skipped
+if more than 12 h late), and a cancelled stay's preheat is withdrawn (cancel,
+or vacation if the ramp already started and nobody is in). The app only
+touches bdl_modes operations it started, and an owner's manual change wins.
+
+**Failures** (Access create/update, Access delete, PIN conflict, preheat,
+vacation, withdrawing a preheat) raise one admins-only hub alert per stay and
+kind until it recovers, and show as the stay's last error on the Stays page.
+
+If a provider is switched on but missing its token or URL it is treated as
+off (with one warning in the log); stays cancelled meanwhile are deleted
+without undoing their visitor or preheat.
 
 ## Where the current stay comes from
 
@@ -26,7 +74,8 @@ stay deletes it. Door PINs and preheat come in later betas.
   `owner` attributes. If Home Assistant can't be reached, or the sensor is
   `unknown`/`unavailable` (e.g. AppDaemon hasn't republished it after an HA
   restart), the hook raises and the hub keeps the last known stay until its
-  checkout.
+  checkout. If the sensor doesn't exist at all (bdl_stays turned off) there
+  is no stay.
 - `app`: the stay on the Stays page whose arrival <= now < checkout, with its
   UUID as the stay `id`.
 
@@ -91,15 +140,27 @@ It never delays or breaks the stay lookup (it runs in the background).
 | `stay_source` | `ha_sensor` | `ha_sensor` or `app` (3.0+) |
 | `arrival_time` / `checkout_time` | `16:00` / `11:00` | filled in for new stays |
 | `horizon_days` | 90 | days ahead in the availability calendar |
+| `pin_provider` | `none` | `none` or `unifi_access` (3.0.0b2+) |
+| `access_host` | `https://192.168.10.1:12445` | UniFi Access developer API |
+| `access_token` | (secret) | Access API token (view:space, edit:visitor) |
+| `door_names` | `Front Door, Ski Room` | doors a guest PIN opens |
+| `pin_length` | 4 | digits in a generated PIN |
+| `pin_blocklist` | (secret) | comma-separated PINs never handed out |
+| `early_access_hours` / `late_access_hours` | 2 / 1 | PIN works from arrival − early to checkout + late |
+| `create_days_before` | 14 | days before arrival the Access visitor is created |
+| `modes_provider` | `none` | `none` or `bdl_modes` (3.0.0b2+) |
+| `modes_url` | (empty) | bdl_modes endpoint, e.g. `http://192.168.10.217:5050/api/appdaemon/bdl_modes` |
+| `modes_api_key` | (secret) | bdl_modes API key |
 
 Settings are set on the hub's Settings page. Home Assistant is read through
-the hub's broker; the app has no network access of its own.
+the hub's broker. UniFi Access and bdl_modes are called directly on the LAN.
 
 ## Container (hub API 2)
 
 Since 2.0.0 the app runs in its own container (`api_version=2`,
-`network=none`, `lifecycle=always` because the hub asks for the stay on
-every homepage request, 96 MB). Since 3.0 its stays live in the container's
+`lifecycle=always` because the hub asks for the stay on every homepage
+request and the engine runs in the background, 96 MB). Since 3.0.0b2 it has
+`network=lan`, to reach the UniFi Access console and bdl_modes. Since 3.0 its stays live in the container's
 SQLite database. It may only read the entities matching its
 `ha.read` permissions (`sensor.bdl_stay_*` plus the default entities above);
 an entity set outside them reads as missing. The card link (`card_url`) is a
