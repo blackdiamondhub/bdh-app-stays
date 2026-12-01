@@ -10,6 +10,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from bdh_sdk import alerts, secrets
+from bdh_sdk import notify as phone
 from bdh_sdk.location import tzinfo
 from bdh_sdk.settings import app_setting
 
@@ -174,6 +175,12 @@ def _key(rec, kind):
 def notify(rec, kind, title, message):
     alerts.push(alerts.Alert(app=APP, key=_key(rec, kind), title=title[:120], body=message[:200],
                              embed_url=PAGE, ttl=alerts.MAX_TTL, wake=False, admins_only=True))
+    # Pop-ups only reach screens signed in as an admin, so failures also go to
+    # the owner's phone (if the hub has a topic set).
+    try:
+        phone.phone(title[:120], message[:2000], key=_key(rec, kind), priority="high", click=PAGE)
+    except Exception:  # noqa: BLE001 - a notification must never stop the engine
+        log.warning("stays: phone notification failed", exc_info=True)
 
 
 def recover(rec, kind):

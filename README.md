@@ -61,6 +61,8 @@ touches bdl_modes operations it started, and an owner's manual change wins.
 **Failures** (Access create/update, Access delete, PIN conflict, preheat,
 vacation, withdrawing a preheat) raise one admins-only hub alert per stay and
 kind until it recovers, and show as the stay's last error on the Stays page.
+The same failure is also sent to the owner's phone (`notify.phone`), if a
+topic is set on the hub's Settings › Phone notifications page.
 
 If a provider is switched on but missing its token or URL it is treated as
 off (with one warning in the log); stays cancelled meanwhile are deleted

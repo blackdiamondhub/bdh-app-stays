@@ -642,6 +642,16 @@ class EngineDbTests(TestCase):
         alerts = patch("stays.worker.alerts")
         self.alerts = alerts.start()
         self.addCleanup(alerts.stop)
+        phone = patch("stays.worker.phone")
+        self.phone = phone.start()
+        self.addCleanup(phone.stop)
+
+    def test_phone_failure_does_not_stop_the_engine(self):
+        self.phone.phone.side_effect = RuntimeError("broker down")
+        self.access.fail["create"] = AccessError("POST /visitors: HTTP 500", code="HTTP_500")
+        self.tick()
+        self.assertEqual(self.alerts.push.call_count, 1)
+        self.assertEqual(Booking.objects.get().alerted, ["access"])
 
     def tick(self, at=None, modes=None):
         at = (at or self.now).timestamp()
@@ -731,6 +741,8 @@ class EngineDbTests(TestCase):
         self.tick()
         self.tick()
         self.assertEqual(self.alerts.push.call_count, 1)
+        self.assertEqual(self.phone.phone.call_count, 1)
+        self.assertEqual(self.phone.phone.call_args.kwargs["key"], f"access:{self.b.id}")
         alert = self.alerts.Alert.call_args.kwargs
         self.assertTrue(alert["admins_only"])
         self.assertEqual((alert["key"], alert["embed_url"]), (f"access:{self.b.id}", "/stays/"))

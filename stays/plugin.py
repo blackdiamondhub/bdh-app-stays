@@ -86,8 +86,10 @@ spec = PluginSpec(
         "ha.read:sensor.main_floor_temperature",
         # Turns the voice assistant back on when a new stay starts (see assistant.py).
         "assistant.control",
-        # Admin-only alerts when a door PIN or heat request fails (see worker.py).
+        # Admin-only alerts when a door PIN or heat request fails (see worker.py),
+        # also sent to the owner's phone.
         "alerts",
+        "notify.phone",
     ),
     # The UniFi Access console and the bdl_modes AppDaemon endpoint are on the
     # lodge LAN (nothing is reached while both providers are off).
