@@ -1,5 +1,5 @@
 from bdh_sdk import OWNER_ONLY, PluginSpec, Setting, Tile
-from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_NONE, TIME
+from bdh_sdk.plugins import BOOL, CHOICE, INT, LIFECYCLE_ALWAYS, NETWORK_LAN, SECRET, TIME
 
 SHARES = (
     {"name": "availability", "type": "text/calendar", "title": "Lodge availability"},
@@ -43,6 +43,37 @@ spec = PluginSpec(
                 help="Guests can switch the screens' voice assistant off; it stays off until "
                      "someone turns it back on. On: it's turned back on when a new stay "
                      "starts, so the next guests find it working."),
+        Setting("pin_provider", "Door PINs", CHOICE, "none",
+                choices=(("none", "Off"), ("unifi_access", "UniFi Access")),
+                help="Off: stays get no door PIN. UniFi Access: each guest stay gets a PIN "
+                     "through an Access visitor that works from shortly before arrival to "
+                     "shortly after checkout (owner visits get none)."),
+        Setting("access_host", "UniFi Access console", default="https://192.168.10.1:12445",
+                help="The Access developer API, https://<console>:12445 (self-signed "
+                     "certificate)."),
+        Setting("access_token", "UniFi Access API token", type=SECRET,
+                help="Access > Settings > General > Advanced > API Token, with the "
+                     "view:space and edit:visitor permissions."),
+        Setting("door_names", "Doors", default="Front Door, Ski Room",
+                help="The Access doors a guest PIN opens, comma-separated, as named in Access."),
+        Setting("pin_length", "PIN length", INT, 4, minimum=4, maximum=8, unit="digits",
+                help="For generated PINs."),
+        Setting("pin_blocklist", "PINs never handed out", type=SECRET,
+                help="Comma-separated, e.g. the owners' and staff codes."),
+        Setting("early_access_hours", "PIN works before arrival", INT, 2, minimum=0,
+                maximum=24, unit="hours"),
+        Setting("late_access_hours", "PIN works after checkout", INT, 1, minimum=0,
+                maximum=24, unit="hours"),
+        Setting("create_days_before", "Create the Access visitor", INT, 14, minimum=1,
+                maximum=60, unit="days before arrival"),
+        Setting("modes_provider", "Heat", CHOICE, "none",
+                choices=(("none", "Off"), ("bdl_modes", "bdl_modes")),
+                help="bdl_modes: preheat the lodge before each arrival and set vacation "
+                     "mode after checkout (unless the next stay arrives within a day)."),
+        Setting("modes_url", "bdl_modes URL",
+                help="The bdl_modes AppDaemon endpoint, e.g. http://192.168.10.217:5050/api/"
+                     "appdaemon/bdl_modes."),
+        Setting("modes_api_key", "bdl_modes API key", type=SECRET),
     ),
     api_version=2,
     # The default entities (see homepage.py and card.py). An entity set on the
@@ -55,9 +86,12 @@ spec = PluginSpec(
         "ha.read:sensor.main_floor_temperature",
         # Turns the voice assistant back on when a new stay starts (see assistant.py).
         "assistant.control",
+        # Admin-only alerts when a door PIN or heat request fails (see worker.py).
+        "alerts",
     ),
-    # Only talks to the hub's broker.
-    network=NETWORK_NONE,
+    # The UniFi Access console and the bdl_modes AppDaemon endpoint are on the
+    # lodge LAN (nothing is reached while both providers are off).
+    network=NETWORK_LAN,
     # The hub asks for the stay on every homepage request with a 3 s deadline,
     # too short to wake a stopped container.
     lifecycle=LIFECYCLE_ALWAYS,

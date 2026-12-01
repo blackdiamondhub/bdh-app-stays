@@ -3,7 +3,7 @@ from datetime import datetime, time, timedelta, timezone
 from unittest.mock import MagicMock, patch
 
 from django.core.cache import cache
-from django.test import SimpleTestCase, TestCase, override_settings
+from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 
 from bdh_sdk import INFO, ON, WARN, Reading, Stay
 from stays import assistant, availability, card, homepage, store
@@ -48,10 +48,24 @@ class CurrentStayTests(SimpleTestCase):
         self.assertIsNone(homepage.current_stay())
 
     def test_unreadable_sensor_raises_so_hub_keeps_last_stay(self, get):
+        from bdh_sdk.ha import HAError
+
         for value in (None, MagicMock(), _state("unavailable"), _state("unknown")):
             get.return_value = value
-            with self.subTest(value), self.assertRaises(RuntimeError):
+            with self.subTest(value), self.assertRaises(RuntimeError), \
+                    patch("stays.homepage.get_all_states", side_effect=HAError("down")):
                 homepage.current_stay()
+
+    def test_missing_sensor_is_no_stay(self, get):
+        # No bdl_stays on this hub: Home Assistant answers, without the sensor.
+        get.return_value = None
+        for states in ([], [{"entity_id": "sensor.other", "state": "1"}]):
+            with self.subTest(states), \
+                    patch("stays.homepage.get_all_states", return_value=states):
+                self.assertIsNone(homepage.current_stay())
+        with patch("stays.homepage.get_all_states",
+                   return_value=[_state("unavailable")]), self.assertRaises(RuntimeError):
+            homepage.current_stay()
 
     def test_bad_or_naive_dates_are_dropped(self, get):
         get.return_value = _state("Jo", arrival="soon", checkout="2026-11-09T11:00:00")
@@ -165,7 +179,8 @@ class ManifestTests(SimpleTestCase):
         from stays.plugin import spec
         m = spec.manifest()
         self.assertEqual(m["api_version"], 2)
-        self.assertEqual((m["network"], m["lifecycle"], m["memory_mb"]), ("none", "always", 96))
+        self.assertEqual((m["network"], m["lifecycle"], m["memory_mb"]), ("lan", "always", 96))
+        self.assertIn("alerts", spec.permissions)
         self.assertEqual((spec.stay, spec.card),
                          ("stays.homepage.current_stay", "stays.card.lodge_card"))
 
@@ -213,6 +228,11 @@ class BrokerTests(SimpleTestCase):
         self.broker.grants = ["settings.*"]
         with self.assertRaises(Exception):
             homepage.current_stay()
+
+    def test_missing_sensor_through_broker_is_no_stay(self):
+        self.broker.on("ha.get_entity_state", lambda p: None)
+        self.broker.on("ha.get_all_states", lambda p: [])
+        self.assertIsNone(homepage.current_stay())
 
     def test_card_from_broker(self):
         self.broker.on("ha.get_all_states", lambda p: _states(**{
@@ -590,3 +610,288 @@ class SpecTests(SimpleTestCase):
         self.assertEqual(spec.manifest()["shares"][0]["name"], availability.SHARE)
         keys = {s.key for s in spec.settings}
         self.assertTrue({"stay_source", "horizon_days", "arrival_time", "checkout_time"} <= keys)
+        by_key = {s.key: s for s in spec.settings}
+        # Installing must not touch doors or heat until the owners switch them on.
+        self.assertEqual((by_key["pin_provider"].default, by_key["modes_provider"].default),
+                         ("none", "none"))
+        for key in ("access_token", "pin_blocklist", "modes_api_key"):
+            self.assertEqual(by_key[key].type, "secret", key)
+
+
+# ------------------------------------------------------- door PINs and heat
+from stays import engine, worker  # noqa: E402
+from stays.test_engine import FakeAccess, FakeModes  # noqa: E402
+
+
+def _settings(**values):
+    return patch("stays.worker.app_setting",
+                 side_effect=lambda app, key, default=None: values.get(key, default))
+
+
+PINS_ON = {"pin_provider": "unifi_access"}
+
+
+class EngineDbTests(TestCase):
+    """The engine on real bookings (the Django side of engine.py)."""
+
+    def setUp(self):
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+        self.b = store.save("Hendersons", self.now + timedelta(days=3),
+                            self.now + timedelta(days=5))
+        self.access = FakeAccess()
+        alerts = patch("stays.worker.alerts")
+        self.alerts = alerts.start()
+        self.addCleanup(alerts.stop)
+
+    def tick(self, at=None, modes=None):
+        at = (at or self.now).timestamp()
+        return worker.make_engine(self.access, modes, clock=lambda: at).tick()
+
+    def test_idle_without_providers(self):
+        cancelled = store.save("Gone", self.now + timedelta(days=9), self.now + timedelta(days=10))
+        Booking.all_objects.filter(id=cancelled.id).update(cancelled=self.now)
+        with _settings(), patch("stays.access.UnifiAccessClient") as access, \
+                patch("stays.bdl_modes.BdlModesClient") as modes:
+            self.assertFalse(worker.tick())
+        access.assert_not_called()
+        modes.assert_not_called()
+        self.assertFalse(Booking.all_objects.filter(id=cancelled.id).exists())
+        b = Booking.objects.get()
+        self.assertEqual((b.pin, b.access_status, b.modes), ("", "", {}))
+
+    def test_visitor_and_pin_are_kept_on_the_booking(self):
+        self.assertTrue(self.tick())
+        b = Booking.objects.get()
+        self.assertRegex(b.pin, r"^\d{4}$")
+        self.assertEqual((b.pin_source, b.access_status, b.access_visitor_id),
+                         ("auto", "active", "v1"))
+        self.assertEqual(self.access.visitors["v1"]["pin"], b.pin)
+        self.tick()                                     # restart-safe: nothing new
+        self.assertEqual(self.access.calls, ["find", "create", "pin"])
+        self.assertEqual(Booking.objects.get().pin, b.pin)
+
+    def test_editing_a_stay_keeps_engine_fields(self):
+        self.tick()
+        b = Booking.objects.get()
+        store.save("The Hendersons", b.arrival, b.checkout + timedelta(days=1), booking=b)
+        self.tick()
+        b2 = Booking.objects.get()
+        self.assertEqual((b2.pin, b2.access_visitor_id), (b.pin, "v1"))
+        self.assertEqual(self.access.visitors["v1"]["first"], "The Hendersons")
+
+    def test_cancel_removes_the_visitor_before_the_stay_goes(self):
+        self.tick()
+        with _settings(**PINS_ON):
+            store.cancel(self.b)
+        self.assertFalse(Booking.objects.exists())      # hidden at once
+        self.assertEqual(Booking.all_objects.count(), 1)
+        self.assertIsNone(store.current(self.now + timedelta(days=4)))
+        self.assertNotIn(b"VEVENT", availability.feed(self.now))
+        self.tick()
+        self.assertEqual(self.access.visitors, {})
+        self.assertEqual(Booking.all_objects.count(), 0)
+
+    def test_cancel_with_providers_off_deletes_at_once(self):
+        with _settings():
+            store.cancel(self.b)
+        self.assertEqual(Booking.all_objects.count(), 0)
+
+    def test_cancel_without_a_visitor_goes_on_the_next_tick(self):
+        with _settings(**PINS_ON):
+            store.cancel(self.b)                        # a tick may be creating one
+        self.assertFalse(Booking.objects.exists())
+        self.tick()
+        self.assertEqual(self.access.calls, [])
+        self.assertEqual(Booking.all_objects.count(), 0)
+
+    def test_cancelled_stay_is_not_the_current_stay(self):
+        b = store.save("Here now", self.now - timedelta(hours=2), self.now + timedelta(hours=2))
+        Booking.all_objects.filter(id=b.id).update(cancelled=self.now)
+        with _settings(stay_source="app"), patch("stays.homepage.app_setting",
+                                                 return_value="app"):
+            self.assertIsNone(homepage.current_stay())
+
+    def test_withdraws_preheat_of_a_cancelled_stay(self):
+        modes = FakeModes()
+        b = store.save("Soon", self.now + timedelta(hours=10), self.now + timedelta(hours=30))
+        Booking.objects.filter(id=self.b.id).delete()
+        self.access = None
+        self.tick(modes=modes)
+        self.assertEqual([c for c, _ in modes.cmds], ["preheat"])
+        self.assertTrue(Booking.objects.get(id=b.id).modes["preheat"]["owned"])
+        with _settings(modes_provider="bdl_modes"):
+            store.cancel(b)
+        self.assertEqual(Booking.all_objects.count(), 1)
+        self.tick(modes=modes)
+        self.assertEqual([c for c, _ in modes.cmds], ["preheat", "cancel"])
+        self.assertEqual(Booking.all_objects.count(), 0)
+
+    def test_failures_alert_admins_once_until_recovered(self):
+        self.access.fail["create"] = AccessError("POST /visitors: HTTP 500", code="HTTP_500")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.alerts.push.call_count, 1)
+        alert = self.alerts.Alert.call_args.kwargs
+        self.assertTrue(alert["admins_only"])
+        self.assertEqual((alert["key"], alert["embed_url"]), (f"access:{self.b.id}", "/stays/"))
+        b = Booking.objects.get()
+        self.assertEqual((b.access_status, b.alerted), ("error", ["access"]))
+        self.assertIn("HTTP 500", b.last_error)
+        self.access.fail.clear()
+        self.tick()
+        self.alerts.dismiss.assert_called_once_with("stays", f"access:{self.b.id}")
+        self.assertEqual(Booking.objects.get().last_error, "")
+
+    def test_clients_come_from_the_settings(self):
+        with _settings(), patch("stays.worker.secrets.get", return_value="x"):
+            self.assertIsNone(worker.access_client())
+            self.assertIsNone(worker.modes_client())
+        with _settings(**PINS_ON, modes_provider="bdl_modes", modes_url="http://m/api"), \
+                patch("stays.worker.secrets.get", return_value="key"):
+            self.assertEqual(worker.access_client().door_names, ["Front Door", "Ski Room"])
+            self.assertEqual(worker.modes_client().url, "http://m/api")
+        with _settings(**PINS_ON), patch("stays.worker.secrets.get", return_value=""):
+            self.assertIsNone(worker.access_client())   # no token: off
+
+    def test_engine_thread_only_in_the_server(self):
+        self.assertFalse(worker.should_start(["manage.py", "test"]))
+        self.assertTrue(worker.should_start(["/x/bdh_sdk/runtime/__main__.py"]))
+        with patch.dict("os.environ", {"BDH_STAYS_ENGINE": "off"}):
+            self.assertFalse(worker.should_start(["/x/bdh_sdk/runtime/__main__.py"]))
+
+
+class EngineLockTests(TransactionTestCase):
+    """Ticks never hold the lock across Access/bdl_modes calls."""
+
+    setUp = EngineDbTests.setUp
+    tick = EngineDbTests.tick
+
+    def test_page_pin_action_does_not_wait_on_a_slow_tick(self):
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+        access = self.access
+
+        def slow_find(keyword, marker):
+            entered.set()
+            release.wait(10)                            # Access console hanging
+            return None
+
+        access.find_visitor = slow_find
+        at = self.now.timestamp()
+        results = []
+
+        def run_tick():
+            from django.db import connection
+            try:
+                results.append(worker.make_engine(access, None, clock=lambda: at).tick())
+            finally:
+                connection.close()
+
+        t = threading.Thread(target=run_tick)
+        t.start()
+        try:
+            self.assertTrue(entered.wait(5))
+            done = threading.Event()
+
+            def page():
+                from django.db import connection
+                try:
+                    worker.make_engine().set_pin(str(self.b.id), "97531")
+                    done.set()
+                finally:
+                    connection.close()
+
+            p = threading.Thread(target=page)
+            p.start()
+            p.join(3)
+            self.assertTrue(done.is_set(), "set_pin waited on the tick")
+        finally:
+            release.set()
+            t.join(10)
+        self.assertEqual(results, [True])
+        b = Booking.objects.get()
+        # The tick generated a PIN before the page set one: the page's wins.
+        self.assertEqual((b.pin, b.pin_source, b.access_visitor_id), ("97531", "manual", "v1"))
+        self.tick()
+        self.assertEqual(self.access.visitors["v1"]["pin"], "97531")
+
+
+from stays.access import AccessError  # noqa: E402
+
+
+@patch("stays.store.tzinfo", return_value=VANCOUVER)
+@patch("stays.views.tzinfo", return_value=VANCOUVER)
+class StaysPagePinTests(TestCase):
+    def setUp(self):
+        from django.urls import reverse
+        self.url = reverse("stays")
+        now = datetime.now(timezone.utc)
+        self.b = store.save("Smiths", now + timedelta(days=3), now + timedelta(days=5))
+        Booking.objects.filter(id=self.b.id).update(pin="4826", access_status="active")
+        self.settings = _settings(**PINS_ON)
+        self.settings.start()
+        self.addCleanup(self.settings.stop)
+
+    def _pin(self, action, **data):
+        return self.client.post(self.url, {"action": action, "id": str(self.b.id), **data})
+
+    def test_only_admins(self, *_):
+        self.assertEqual(self._pin("regenerate_pin").status_code, 403)
+        from django.contrib.auth.models import User
+        self.client.force_login(User.objects.create_user("guest", password="pw"))
+        self.assertEqual(self._pin("set_pin", pin="9753").status_code, 403)
+        self.assertEqual(Booking.objects.get().pin, "4826")
+
+    def test_pin_is_masked_with_a_reveal(self, *_):
+        self.client.force_login(_owner())
+        page = self.client.get(self.url).content.decode()
+        self.assertIn("•••• Show", page)
+        self.assertIn('<span class="code">4826</span>', page)
+        self.assertIn("Set in UniFi Access", page)
+
+    def test_set_regenerate_and_clear(self, *_):
+        self.client.force_login(_owner())
+        with patch("stays.worker.poke") as poke:
+            self.assertEqual(self._pin("set_pin", pin="9753").status_code, 302)
+            poke.assert_called()
+        b = Booking.objects.get()
+        self.assertEqual((b.pin, b.pin_source), ("9753", "manual"))
+        self.assertEqual(self._pin("regenerate_pin").status_code, 302)
+        b = Booking.objects.get()
+        self.assertEqual(b.pin_source, "auto")
+        self.assertNotIn(b.pin, ("9753", "4826"))
+        self._pin("set_pin", pin="9753")
+        self._pin("set_pin", pin="")
+        b = Booking.objects.get()
+        self.assertEqual(b.pin_source, "auto")
+        self.assertRegex(b.pin, r"^\d{4}$")
+
+    def test_invalid_pins_are_shown_not_saved(self, *_):
+        self.client.force_login(_owner())
+        for pin, msg in (("1234", "too easy"), ("12", "4–8 digits")):
+            with self.subTest(pin):
+                self.assertContains(self._pin("set_pin", pin=pin), msg, status_code=400)
+        with patch("stays.worker.secrets.get", return_value="2580"):
+            self.assertContains(self._pin("set_pin", pin="2580"), "reserved", status_code=400)
+        self.assertEqual(Booking.objects.get().pin, "4826")
+
+    def test_owner_visits_and_pins_off_have_no_pin_controls(self, *_):
+        self.client.force_login(_owner())
+        Booking.objects.update(owner=True)
+        self.assertNotContains(self.client.get(self.url), "Door PIN")
+        self.assertContains(self._pin("regenerate_pin"), "Owner visits", status_code=400)
+        Booking.objects.update(owner=False)
+        self.settings.stop()
+        with _settings():
+            self.assertNotContains(self.client.get(self.url), "Door PIN")
+            self.assertContains(self._pin("regenerate_pin"), "Door PINs are off",
+                                status_code=400)
+        self.settings.start()
+
+    def test_pin_never_in_the_hook_or_the_share(self, *_):
+        Booking.objects.update(arrival=datetime.now(timezone.utc) - timedelta(hours=1))
+        with patch("stays.homepage.app_setting", return_value="app"):
+            stay = homepage.current_stay()
+        self.assertNotIn("4826", repr(stay))
+        self.assertNotIn(b"4826", availability.feed())
