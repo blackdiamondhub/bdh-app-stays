@@ -1,4 +1,9 @@
-"""Reads the stay in progress from the Stays AppDaemon app's HA sensor."""
+"""The stay in progress, for the hub's ``stay`` hook.
+
+``stay_source`` picks where it comes from: the bdl_stays AppDaemon app's HA
+sensor (the default, until the switch to this app) or the stays entered on
+the Stays page.
+"""
 import logging
 from datetime import datetime
 
@@ -10,12 +15,19 @@ from . import assistant
 
 log = logging.getLogger(__name__)
 
+SOURCE_HA = "ha_sensor"
+SOURCE_APP = "app"
 DEFAULT_ENTITY = "sensor.bdl_stay_current"
 NO_STAY = "none"
 # HA reports these when AppDaemon hasn't (re)published the sensor. Treat them
 # as a failed lookup so the hub keeps the last known stay instead of
 # dropping a guest back to the dashboard.
 UNKNOWN = {"unknown", "unavailable", ""}
+
+
+def source():
+    value = app_setting("stays", "stay_source", SOURCE_HA)
+    return SOURCE_APP if value == SOURCE_APP else SOURCE_HA
 
 
 def entity():
@@ -33,12 +45,32 @@ def _when(value):
 
 
 def current_stay():
-    stay = _read()
+    _check_availability()
+    stay = _from_app() if source() == SOURCE_APP else _read()
     try:
         assistant.follow(stay)
     except Exception:  # never let it break the stay lookup
         log.exception("voice assistant stay check failed")
     return stay
+
+
+def _check_availability():
+    from . import availability
+
+    try:
+        availability.maybe_publish_async()
+    except Exception:
+        log.exception("availability check failed")
+
+
+def _from_app():
+    from . import store
+
+    booking = store.current()
+    if booking is None:
+        return None
+    return Stay(guest=booking.guest, arrival=booking.arrival, checkout=booking.checkout,
+                owner=booking.owner, id=str(booking.id))
 
 
 def _read():
