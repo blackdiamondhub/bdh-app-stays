@@ -418,7 +418,7 @@ class AppSourceTests(TestCase):
         now = datetime.now(timezone.utc)
         b = store.save("Smiths", now - timedelta(hours=2), now + timedelta(days=2), owner=True)
         stay = homepage.current_stay()
-        self.assertEqual((stay.guest, stay.owner, stay.id), ("Smiths", True, str(b.id)))
+        self.assertEqual((stay.guest, stay.admin, stay.id), ("Smiths", True, str(b.id)))
         self.assertEqual(stay.checkout, b.checkout)
         get.assert_not_called()
 
