@@ -11,7 +11,7 @@ homepage.
 Admins add, edit and cancel stays on the Stays tile (admin only; everyone
 else gets 403). A stay is a guest name, arrival and checkout
 (lodge time; new stays start at the `arrival_time` / `checkout_time`
-settings, 16:00 / 11:00), an **Admin stay** flag and notes (admins only: the Stays page and the assistant, never the screens). Stays can't
+settings, 16:00 / 11:00), an **Admin stay** flag and notes that only admins see (on the Stays page, or by asking the assistant). Stays can't
 overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
 other apps see the same stay after its name or dates are edited. Cancelling a
 stay hides it at once everywhere (page, hook, availability calendar). While

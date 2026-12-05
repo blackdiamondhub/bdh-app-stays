@@ -738,15 +738,13 @@ class AssistantToolsTests(TestCase):
         add = next(t for t in assistant_tools.tools() if t.id == "add_stay")
         self.assertIn("list_stays", add.params["properties"]["notes"]["description"])  # ...and say so
 
-    def test_admin_stay_input_and_legacy_owner_alias(self, *_):
+    def test_add_admin_stay(self, *_):
         self.run_tool("add_stay", guest="Stefan", arrival_date="2026-12-18",
                       checkout_date="2026-12-20", admin_stay=True)
-        self.run_tool("add_stay", guest="Old caller", arrival_date="2026-12-21",
-                      checkout_date="2026-12-23", owner=True)
-        self.run_tool("add_stay", guest="Smiths", arrival_date="2026-12-24",
-                      checkout_date="2026-12-26", admin_stay=False, owner=True)
+        self.run_tool("add_stay", guest="Smiths", arrival_date="2026-12-21",
+                      checkout_date="2026-12-23")
         self.assertEqual(dict(Booking.objects.values_list("guest", "owner")),
-                         {"Stefan": True, "Old caller": True, "Smiths": False})
+                         {"Stefan": True, "Smiths": False})
 
 # ------------------------------------------------------- door PINs and heat
 from stays import engine, worker  # noqa: E402

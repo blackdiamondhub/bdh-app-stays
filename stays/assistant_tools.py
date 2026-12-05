@@ -18,10 +18,9 @@ LIST_STAYS = "list_stays"
 ADD_STAY = "add_stay"
 CANCEL_STAY = "cancel_stay"
 MAX_LISTED = 20
-# The model-facing name for Booking.owner. add_stay still accepts the old
-# "owner" key, so callers from before the rename keep working.
+# The model-facing name for Booking.owner (the model and voice history never
+# see the field name).
 ADMIN_KEY = "admin_stay"
-LEGACY_ADMIN_KEY = "owner"
 
 
 def _now():
@@ -64,8 +63,8 @@ def tools(mode=None):
                  ADMIN_KEY: {"type": "boolean",
                              "description": "True for an admin stay (the household or staff staying, not guests)."},
                  "notes": {"type": "string", "maxLength": store.MAX_NOTES,
-                           "description": "Optional notes for admins: on the Stays page and in "
-                                          "list_stays, never on the screens."},
+                           "description": "Optional notes only admins see, on the Stays page and in "
+                                          "list_stays."},
              }, required=["guest", "arrival_date", "checkout_date"]),
              confirm=True),
         Tool(CANCEL_STAY, "Cancel a stay",
@@ -129,18 +128,12 @@ def _when(args, prefix):
     return store.lodge_time(day, at)
 
 
-def _admin(args):
-    if ADMIN_KEY in args:
-        return bool(args[ADMIN_KEY])
-    return bool(args.get(LEGACY_ADMIN_KEY))
-
-
 def _add_stay(args, now):
     arrival, checkout = _when(args, "arrival"), _when(args, "checkout")
     if checkout <= now:
         raise ToolError("That stay would already be over; check the dates.")
     try:
-        b = store.save(args["guest"], arrival, checkout, owner=_admin(args),
+        b = store.save(args["guest"], arrival, checkout, owner=bool(args.get(ADMIN_KEY)),
                        notes=args.get("notes", ""))
     except store.Invalid as exc:
         raise ToolError(str(exc)) from None
