@@ -1,4 +1,4 @@
-"""The Stays page: owners add, edit and cancel stays."""
+"""The Stays page: admins add, edit and cancel stays."""
 import uuid
 from datetime import date, datetime, time, timedelta, timezone
 from functools import wraps
@@ -25,7 +25,7 @@ ACCESS_STATUS = {
     "expired": "Expired",
     "removed": "Removed from UniFi Access",
     "error": "UniFi Access problem",
-    "owner": "Owner visit: no PIN",
+    "owner": "Admin stay: no PIN",
     "": "Not in UniFi Access yet",
 }
 PAST_DAYS = 30

@@ -104,7 +104,7 @@ def _header(states):
         return f"Preheating for {who}", f"Ready {ready}" if ready else "", ON
 
     if upcoming:
-        who = "Owner visit" if upcoming["owner"] else upcoming["guest"]
+        who = "your visit" if upcoming["owner"] else upcoming["guest"]
         detail = f"Next: {who}, {_when_text(upcoming['arrival'])}"
     else:
         detail = "No upcoming stays"

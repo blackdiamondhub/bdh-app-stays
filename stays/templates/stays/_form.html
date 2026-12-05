@@ -20,11 +20,11 @@
         </div>
     </div>
     <div class="hst-row">
-        <div class="lbl"><b>Owner visit</b><small>The screens act as signed in while you're here.</small></div>
-        <div class="ctl"><label class="hst-tog"><input type="checkbox" name="owner"{% if s.owner %} checked{% endif %} aria-label="Owner visit"><span></span></label></div>
+        <div class="lbl"><b>Admin stay</b><small>Wall screens sign in as admin for the stay and sign out at checkout. Turn on &quot;Sign in during admin stays&quot; in Settings → Wall screens.</small></div>
+        <div class="ctl"><label class="hst-tog"><input type="checkbox" name="owner"{% if s.owner %} checked{% endif %} aria-label="Admin stay"><span></span></label></div>
     </div>
     <div class="hst-row">
-        <div class="lbl" style="flex-basis:100%"><b>Notes</b><small>Only on this page.</small>
+        <div class="lbl" style="flex-basis:100%"><b>Notes</b><small>Only admins see these, here or by asking the assistant.</small>
             <textarea class="hst-in st-notes" name="notes" maxlength="2000">{{ s.notes }}</textarea></div>
     </div>
     <div class="st-act">

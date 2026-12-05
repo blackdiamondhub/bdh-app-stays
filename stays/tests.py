@@ -151,6 +151,34 @@ class LodgeCardTests(SimpleTestCase):
         self.assertEqual(c.title, "Welcome back")
         self.assertTrue(c.detail.startswith("Leaving "), c.detail)
 
+    def test_admin_stay_next_is_your_visit(self, get):
+        get.return_value = _states(**{
+            "input_select.bdl_occupancy": ("home", {}),
+            "sensor.bdl_stay_next": ("Stefan", {
+                "guest": "Stefan", "owner": True, "arrival": self._tomorrow_4pm()}),
+        })
+        c = card.lodge_card()
+        self.assertEqual((c.title, c.detail), ("Lodge empty", "Next: your visit, tomorrow, 4 PM"))
+
+    def test_home_card_never_says_admin_stay_or_owner(self, get):
+        # The card is on the kiosk home screen: the internal words for an
+        # admin stay must not reach it in any state.
+        import itertools
+        stays = [("none", {}),
+                 ("Smiths", {"guest": "Smiths", "arrival": self._tomorrow_4pm(),
+                             "checkout": self._soon(days=2)}),
+                 ("Stefan", {"guest": "Stefan", "owner": True, "arrival": self._tomorrow_4pm(),
+                             "checkout": self._soon(days=2)})]
+        for cur, nxt, occ in itertools.product(stays, stays, ("home", "away", "preheat")):
+            get.return_value = _states(**{"sensor.bdl_stay_current": cur,
+                                          "sensor.bdl_stay_next": nxt,
+                                          "input_select.bdl_occupancy": (occ, {})})
+            c = card.lodge_card()
+            text = " ".join([c.title, c.detail, *c.alerts]).lower()
+            with self.subTest(cur=cur[0], next=nxt[0], occupancy=occ):
+                self.assertNotIn("admin stay", text)
+                self.assertNotIn("owner", text)
+
     def test_unresolved_mode_issues_are_alerts(self, get):
         get.return_value = _states(**{"sensor.bdl_modes_status": (
             "failed", {"issues": ["Living room fireplace off"]})})
@@ -179,14 +207,15 @@ class HubGuestModeTests(TestCase):
         self.assertEqual((status["mode"], status["stay"]), ("guest", ""))
 
     @patch("stays.homepage.get_entity_state")
-    def test_owner_visit_is_an_admin_stay(self, get):
-        from django.contrib.auth.models import User
-
-        User.objects.create_user("lodge", password="pw", is_staff=True)
+    def test_admin_stay_leaves_the_screens_in_guest_mode(self, get):
+        # An admin stay never signs a browser in by itself: only the hub's
+        # wall-screen rule does that, for enrolled screens (StayIdContractTests).
         checkout = (datetime.now(LODGE) + timedelta(days=1)).isoformat()
-        get.return_value = _state("Owner visit", guest="Owner visit", owner=True, checkout=checkout)
-        with override_settings(HUB_ADMIN_STAY_USER="lodge"):
-            self.assertEqual(self.client.get("/hub/api/status/").json()["mode"], "admin")
+        get.return_value = _state("Admin stay", guest="Admin stay", owner=True, checkout=checkout)
+        status = self.client.get("/hub/api/status/").json()
+        self.assertEqual(status["mode"], "guest")
+        self.assertTrue(status["stay"])
+
 
 class ManifestTests(SimpleTestCase):
     def test_hub_api_2_manifest(self):
@@ -692,6 +721,31 @@ class AssistantToolsTests(TestCase):
         self.assertIn("Smiths", self.run_tool("cancel_stay", stay_id=str(b.id)))
         self.assertFalse(Booking.objects.filter(id=b.id).exists())
 
+    def test_the_model_never_sees_owner(self, *_):
+        # Schemas and results go to the model and into the voice history
+        # page, so the internal field name must not leak into either.
+        import json
+        from stays import assistant_tools
+        store.save("Stefan", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11), owner=True)
+        store.save("Smiths", _at(2026, 12, 21, 16), _at(2026, 12, 23, 11), notes="Two dogs")
+        for t in assistant_tools.tools():
+            with self.subTest(t.id):
+                self.assertNotIn("owner", json.dumps(t.params).lower())
+        out = self.run_tool("list_stays")
+        self.assertNotIn("owner", json.dumps(out).lower())
+        self.assertEqual([s["admin_stay"] for s in out["stays"]], [True, False])
+        self.assertIn("Two dogs", json.dumps(out))   # notes do reach the assistant...
+        add = next(t for t in assistant_tools.tools() if t.id == "add_stay")
+        self.assertIn("list_stays", add.params["properties"]["notes"]["description"])  # ...and say so
+
+    def test_add_admin_stay(self, *_):
+        self.run_tool("add_stay", guest="Stefan", arrival_date="2026-12-18",
+                      checkout_date="2026-12-20", admin_stay=True)
+        self.run_tool("add_stay", guest="Smiths", arrival_date="2026-12-21",
+                      checkout_date="2026-12-23")
+        self.assertEqual(dict(Booking.objects.values_list("guest", "owner")),
+                         {"Stefan": True, "Smiths": False})
+
 # ------------------------------------------------------- door PINs and heat
 from stays import engine, worker  # noqa: E402
 from stays.test_engine import FakeAccess, FakeModes  # noqa: E402
@@ -966,7 +1020,7 @@ class StaysPagePinTests(TestCase):
         self.client.force_login(_owner())
         Booking.objects.update(owner=True)
         self.assertNotContains(self.client.get(self.url), "Door PIN")
-        self.assertContains(self._pin("regenerate_pin"), "Owner visits", status_code=400)
+        self.assertContains(self._pin("regenerate_pin"), "Admin stays", status_code=400)
         Booking.objects.update(owner=False)
         self.settings.stop()
         with _settings():
@@ -981,3 +1035,190 @@ class StaysPagePinTests(TestCase):
             stay = homepage.current_stay()
         self.assertNotIn("4826", repr(stay))
         self.assertNotIn(b"4826", availability.feed())
+
+
+# --------------------------------------------------------------- stay ids
+# The hub follows admin stays (signs enrolled wall screens in as admin, and
+# out at checkout) only with stable stay ids, and only while the saved
+# stay_source is the one it knows has them (hub wallscreens.core).
+
+def _valid_id(value):
+    from hub.status import valid_stay_id
+    return valid_stay_id(value)
+
+
+def _in_progress_app(admin):
+    now = datetime.now(timezone.utc)
+    store.save("Smiths", now - timedelta(hours=2), now + timedelta(days=2), owner=admin)
+    return None
+
+
+def _in_progress_ha(admin):
+    now = datetime.now(LODGE)
+    return _state("Smiths", guest="Smiths", owner=admin,
+                  arrival=(now - timedelta(hours=2)).isoformat(),
+                  checkout=(now + timedelta(days=2)).isoformat())
+
+
+# One stay in progress per source. A new source must add one here and
+# declare itself in homepage.STABLE_IDS.
+SOURCE_FIXTURES = {homepage.SOURCE_APP: _in_progress_app, homepage.SOURCE_HA: _in_progress_ha}
+
+
+def _hub_source(value):
+    from hub_settings.models import AppSetting
+    AppSetting.objects.update_or_create(app_id="stays", key="stay_source",
+                                        defaults={"value": value})
+
+
+class StayIdDeclarationTests(SimpleTestCase):
+    def test_every_source_declares_whether_its_ids_are_stable(self):
+        from stays.plugin import spec
+
+        choices = {value for value, _label in
+                   next(s for s in spec.settings if s.key == "stay_source").choices}
+        self.assertEqual(choices, set(homepage.STABLE_IDS))
+        self.assertEqual(set(SOURCE_FIXTURES), set(homepage.STABLE_IDS))
+        for source, stable in homepage.STABLE_IDS.items():
+            with self.subTest(source):
+                self.assertIs(type(stable), bool)
+
+    def test_hub_follows_exactly_the_sources_with_stable_ids(self):
+        from wallscreens import core
+
+        with_ids = {s for s, stable in homepage.STABLE_IDS.items() if stable}
+        self.assertEqual(with_ids, {core.STAYS_SOURCE_WITH_IDS})
+        self.assertEqual(core.STAYS_SOURCE_KEY, "stay_source")
+        self.assertEqual(core.STAYS_APP, "stays")
+
+
+@patch("stays.homepage.get_entity_state")
+class StayIdContractTests(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def _stay(self, source, admin, get):
+        get.return_value = SOURCE_FIXTURES[source](admin)
+        with override_settings(BDH_STAYS_STAY_SOURCE=source):
+            return homepage.current_stay()
+
+    def test_each_source_gives_ids_as_declared(self, get):
+        from hub.status import _stay_value
+
+        for source, stable in homepage.STABLE_IDS.items():
+            for admin in (False, True):
+                with self.subTest(source=source, admin=admin):
+                    Booking.all_objects.all().delete()
+                    stay = self._stay(source, admin, get)
+                    self.assertIsNotNone(stay)
+                    self.assertIs(stay.admin, admin)
+                    self.assertEqual(_valid_id(stay.id), stable)
+                    # What the hub keeps from the hook.
+                    self.assertEqual("id" in _stay_value(stay), stable)
+
+    def test_id_survives_edits_restart_and_engine_sync(self, get):
+        first = self._stay(homepage.SOURCE_APP, True, get)
+        b = Booking.objects.get()
+        self.assertEqual(first.id, str(b.id))
+        store.save("The Smith family", b.arrival - timedelta(hours=1),
+                   b.checkout + timedelta(days=1), owner=True, booking=b)
+        worker.make_engine(FakeAccess(), FakeModes()).tick()     # a re-sync
+        cache.clear()                                            # a restart: nothing in memory
+        with override_settings(BDH_STAYS_STAY_SOURCE=homepage.SOURCE_APP):
+            again = homepage.current_stay()
+        self.assertEqual(again.id, first.id)
+        self.assertEqual(again.guest, "The Smith family")
+
+    def test_next_stay_gets_a_new_id(self, get):
+        now = datetime.now(timezone.utc)
+        a = store.save("Smiths", now - timedelta(days=1), now + timedelta(hours=1), owner=True)
+        b = store.save("Joneses", now + timedelta(hours=1), now + timedelta(days=2), owner=True)
+        with override_settings(BDH_STAYS_STAY_SOURCE=homepage.SOURCE_APP):
+            self.assertEqual(homepage.current_stay().id, str(a.id))
+            with patch("stays.store._now", return_value=now + timedelta(hours=2)):
+                self.assertEqual(homepage.current_stay().id, str(b.id))
+        self.assertNotEqual(a.id, b.id)
+
+
+@patch("stays.homepage.get_entity_state")
+class HubWallScreenStayTests(TransactionTestCase):
+    """The hub's own reading of Stays (wallscreens.core.stay_now), end to end.
+    Committed rows: the hub runs the stay hook on a pool thread."""
+
+    def setUp(self):
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def test_admin_stay_from_this_app_is_followed_with_its_id(self, get):
+        from wallscreens import core
+
+        _hub_source(homepage.SOURCE_APP)
+        self.assertTrue(core.stays_installed())
+        self.assertTrue(core.stay_ids_ok())
+        now = datetime.now(timezone.utc)
+        b = store.save("Stefan", now - timedelta(hours=2), now + timedelta(days=2), owner=True)
+        kind, stay = core.stay_now()
+        self.assertEqual(kind, core.ADMIN)
+        self.assertEqual((stay["key"], stay["checkout"]), (str(b.id), b.checkout))
+        get.assert_not_called()
+
+    def test_guest_stay_from_this_app_signs_out_by_its_id(self, get):
+        from wallscreens import core
+
+        _hub_source(homepage.SOURCE_APP)
+        now = datetime.now(timezone.utc)
+        b = store.save("Smiths", now - timedelta(hours=2), now + timedelta(days=2))
+        kind, stay = core.stay_now()
+        self.assertEqual((kind, stay["key"]), (core.GUEST, str(b.id)))
+
+    def test_admin_stay_from_home_assistant_is_never_followed(self, get):
+        from wallscreens import core
+
+        _hub_source(homepage.SOURCE_HA)
+        self.assertFalse(core.stay_ids_ok())
+        get.return_value = _in_progress_ha(True)
+        kind, stay = core.stay_now()
+        self.assertEqual((kind, stay["key"]), (core.NOID, ""))
+
+
+class NoOwnerWordingTests(TestCase):
+    """UI copy says "admin stay", never "owner" (the field name stays)."""
+
+    WORD = "owner"
+
+    def _visible(self, html):
+        import re
+        html = re.sub(r"<(script|style)\b.*?</\1>", " ", html, flags=re.S | re.I)
+        attrs = " ".join(re.findall(r'(?:aria-label|title|placeholder|data-bdh-confirm[\w-]*)="([^"]*)"',
+                                    html))
+        return re.sub(r"<[^>]+>", " ", html) + " " + attrs
+
+    def test_settings_copy(self):
+        from stays.plugin import spec
+        for s in spec.settings:
+            text = " ".join([s.label, s.help or "", *(l for _v, l in (s.choices or ()))])
+            with self.subTest(s.key):
+                self.assertNotIn(self.WORD, text.lower())
+
+    def test_messages(self):
+        from stays import views
+        for text in views.ACCESS_STATUS.values():
+            self.assertNotIn(self.WORD, text.lower())
+        for t in __import__("stays.assistant_tools", fromlist=["tools"]).tools():
+            with self.subTest(t.id):
+                self.assertNotIn(self.WORD, (t.title + " " + t.description).lower())
+
+    @patch("stays.store.tzinfo", return_value=VANCOUVER)
+    @patch("stays.views.tzinfo", return_value=VANCOUVER)
+    def test_stays_page(self, *_):
+        from django.urls import reverse
+        now = datetime.now(timezone.utc)
+        store.save("Stefan", now - timedelta(hours=2), now + timedelta(days=1), owner=True)
+        store.save("Stefan", now - timedelta(days=5), now - timedelta(days=3), owner=True)
+        from django.contrib.auth.models import User
+        self.client.force_login(User.objects.create_user("stefan", password="pw", is_staff=True))
+        with patch("stays.homepage.app_setting", return_value="ha_sensor"):
+            html = self.client.get(reverse("stays")).content.decode()
+        self.assertIn("Admin stay", html)
+        self.assertNotIn(self.WORD, self._visible(html).lower())

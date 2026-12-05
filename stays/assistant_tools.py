@@ -18,6 +18,9 @@ LIST_STAYS = "list_stays"
 ADD_STAY = "add_stay"
 CANCEL_STAY = "cancel_stay"
 MAX_LISTED = 20
+# The model-facing name for Booking.owner (the model and voice history never
+# see the field name).
+ADMIN_KEY = "admin_stay"
 
 
 def _now():
@@ -43,13 +46,13 @@ def _clock(what, key):
 def tools(mode=None):
     return [
         Tool(LIST_STAYS, "List stays",
-             "The lodge's stay in progress and the upcoming stays (guests or the owners): who, arrival and "
-             "checkout, nights, and each stay's id for cancel_stay. Also today's date at the lodge.",
+             "The lodge's stay in progress and the upcoming stays (guests, or admin stays by the household or staff): who, arrival and "
+             "checkout, nights, notes, and each stay's id for cancel_stay. Also today's date at the lodge.",
              params=_params({}), readonly=True),
         Tool(ADD_STAY, "Add a stay",
              "Book a stay at the lodge, like the Stays page. Stays can't overlap (back-to-back is fine). "
              "Guest stays get a door PIN and the lodge is heated before arrival automatically when those "
-             "are set up; owner visits get no PIN.",
+             "are set up; admin stays get no PIN.",
              params=_params({
                  "guest": {"type": "string", "minLength": 1, "maxLength": store.MAX_GUEST,
                            "description": "Who's staying, e.g. The Smiths."},
@@ -57,10 +60,11 @@ def tools(mode=None):
                  "checkout_date": _date("checkout"),
                  "arrival_time": _clock("arrival", "arrival_time"),
                  "checkout_time": _clock("checkout", "checkout_time"),
-                 "owner": {"type": "boolean",
-                           "description": "True when it's the owners themselves staying, not guests."},
+                 ADMIN_KEY: {"type": "boolean",
+                             "description": "True for an admin stay (the household or staff staying, not guests)."},
                  "notes": {"type": "string", "maxLength": store.MAX_NOTES,
-                           "description": "Optional notes for the owners."},
+                           "description": "Optional notes only admins see, on the Stays page and in "
+                                          "list_stays."},
              }, required=["guest", "arrival_date", "checkout_date"]),
              confirm=True),
         Tool(CANCEL_STAY, "Cancel a stay",
@@ -86,7 +90,7 @@ def _nights(b):
 
 def _summary(b):
     nights = _nights(b)
-    who = f"{b.guest} (owners)" if b.owner else b.guest
+    who = f"{b.guest} (admin stay)" if b.owner else b.guest
     return (f"{who}: {_label(b.arrival)} to {_label(b.checkout)}, "
             f"{nights} night{'' if nights == 1 else 's'}")
 
@@ -94,7 +98,7 @@ def _summary(b):
 def _list_stays(args, now):
     found = list(Booking.objects.filter(checkout__gt=now).order_by("arrival")[:MAX_LISTED + 1])
     stays = [{
-        "id": str(b.id), "guest": b.guest, "owner": b.owner,
+        "id": str(b.id), "guest": b.guest, ADMIN_KEY: b.owner,
         "in_progress": b.arrival <= now,
         "arrival": _label(b.arrival), "checkout": _label(b.checkout), "nights": _nights(b),
         **({"notes": b.notes} if b.notes else {}),
@@ -129,7 +133,7 @@ def _add_stay(args, now):
     if checkout <= now:
         raise ToolError("That stay would already be over; check the dates.")
     try:
-        b = store.save(args["guest"], arrival, checkout, owner=bool(args.get("owner")),
+        b = store.save(args["guest"], arrival, checkout, owner=bool(args.get(ADMIN_KEY)),
                        notes=args.get("notes", ""))
     except store.Invalid as exc:
         raise ToolError(str(exc)) from None

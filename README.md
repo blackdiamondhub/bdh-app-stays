@@ -1,8 +1,8 @@
 # bdh-app-stays
 
 Black Diamond Hub app for the lodge's **stays**. It tells the hub who is
-staying, so the homepage welcomes the guests (and an owner visit is an
-**admin stay**: the screens act as signed in as admin while it lasts), keeps the list of stays on its **Stays** page, shares a "Booked"
+staying, so the homepage welcomes the guests (or that it's an **admin stay**:
+the hub can sign its wall screens in as admin while it lasts), keeps the list of stays on its **Stays** page, shares a "Booked"
 **availability calendar**, and provides the **lodge card** at the top of the
 homepage.
 
@@ -11,7 +11,7 @@ homepage.
 Admins add, edit and cancel stays on the Stays tile (admin only; everyone
 else gets 403). A stay is a guest name, arrival and checkout
 (lodge time; new stays start at the `arrival_time` / `checkout_time`
-settings, 16:00 / 11:00), an owner-visit flag and private notes. Stays can't
+settings, 16:00 / 11:00), an **Admin stay** flag and notes that only admins see (on the Stays page, or by asking the assistant). Stays can't
 overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
 other apps see the same stay after its name or dates are edited. Cancelling a
 stay hides it at once everywhere (page, hook, availability calendar). While
@@ -36,9 +36,9 @@ developer API:
 
 - Each guest stay gets a PIN once, kept on the stay: `pin_length` digits,
   never trivial (1234, 1111, 1212…), never in `pin_blocklist`, never another
-  stay's PIN. Owner visits get no PIN.
+  stay's PIN. Admin stays get no PIN.
 - The Stays page shows each upcoming stay's PIN masked, with **Show**,
-  **Set PIN** (an owner's PIN, 4–8 digits, same rules; empty goes back to a
+  **Set PIN** (your own PIN, 4–8 digits, same rules; empty goes back to a
   generated PIN) and **Regenerate**. A manual PIN wins over the generated one.
 - An Access visitor (name = guest, remarks `stays:<stay id>`) is created
   `create_days_before` (14) days before arrival, valid from arrival −
@@ -56,7 +56,7 @@ arrival within 48 h (stable request ids, `update_arrival` when it moves),
 vacation an hour after checkout unless the next arrival is within 24 h (skipped
 if more than 12 h late), and a cancelled stay's preheat is withdrawn (cancel,
 or vacation if the ramp already started and nobody is in). The app only
-touches bdl_modes operations it started, and an owner's manual change wins.
+touches bdl_modes operations it started, and a manual change at the lodge wins.
 
 **Failures** (Access create/update, Access delete, PIN conflict, preheat,
 vacation, withdrawing a preheat) raise one admins-only hub alert per stay and
@@ -83,8 +83,15 @@ without undoing their visitor or preheat.
 - `app`: the stay on the Stays page whose arrival <= now < checkout, with its
   UUID as the stay `id`.
 
-An owner visit (the `owner` attribute, or the Owner visit box on the Stays
-page) is reported to the hub as an admin stay (`Stay.admin`). The hub only
+Only `app` gives stays **stable ids** (`homepage.STABLE_IDS`): the same id for
+the same stay after edits, restarts and engine syncs, and a new one for the
+next stay. The hub needs them only for admin stays: Settings → Wall screens
+signs the wall screens in as admin for an admin stay (and out again at its
+checkout) only while `stay_source` is saved as `app`. Signing the screens out
+when a guest stay starts works with either source.
+
+An admin stay (the sensor's `owner` attribute, or the Admin stay box on the
+Stays page) is reported to the hub as an admin stay (`Stay.admin`). The hub only
 gets the name, times, admin flag and id; door PINs are never
 passed on, because the homepage is a kiosk. Switch to `app` once bdl_stays
 is turned off.
@@ -93,7 +100,7 @@ is turned off.
 
 The app shares `availability` ("Lodge availability", `text/calendar`) with
 apps it's shared with under Settings > Apps > Sharing (e.g. the calendar).
-Each stay, owner visits included, is one all-day **Booked** event from the
+Each stay, admin stays included, is one all-day **Booked** event from the
 arrival date through the checkout date, marked free (`TRANSP:TRANSPARENT`)
 so it doesn't block the day. Nothing else is shared: no names, notes or
 times, and each UID is a salted hash rather than the stay's id. Stays that
@@ -109,7 +116,7 @@ The `card` hook reads all HA states in one request and shows:
 | Lodge state | Title | Detail |
 |---|---|---|
 | Guest stay | Welcome, *guest* | Checkout *when* |
-| Owner visit | Welcome back | Leaving *when* |
+| Admin stay | Welcome back | Leaving *when* |
 | `input_select.bdl_occupancy` = `preheat` | Preheating for *guest* / your visit | Ready *arrival* |
 | `away` | Vacation mode | Next: *guest*, *arrival* (or No upcoming stays) |
 | otherwise | Lodge empty | same as above |
