@@ -5,9 +5,9 @@ SHARES = (
     {"name": "availability", "type": "text/calendar", "title": "Lodge availability"},
 )
 
-# The app tells the hub when guests (or the owners) are staying (an owner
-# visit is an admin stay: the screens act as signed in) and provides the
-# lodge card. Admins manage the stays on its page; a "Booked" calendar of the dates is shared with other apps.
+# The app tells the hub when guests are staying, or an admin stay (the hub can
+# sign the wall screens in as admin for it; see homepage.STABLE_IDS), and
+# provides the lodge card. Admins manage the stays on its page; a "Booked" calendar of the dates is shared with other apps.
 spec = PluginSpec(
     id="stays",
     app="stays",
@@ -33,8 +33,8 @@ spec = PluginSpec(
         Setting("stay_source", "Stay source", CHOICE, "ha_sensor",
                 choices=(("ha_sensor", "Home Assistant (bdl_stays sensor)"),
                          ("app", "This app's stays")),
-                help="Where the hub gets the stay in progress. Switch to this app once "
-                     "bdl_stays is turned off."),
+                help="Where the hub gets the stay in progress. Only this app's stays let the "
+                     "wall screens follow admin stays (Settings → Wall screens)."),
         Setting("arrival_time", "Usual arrival time", TIME, "16:00",
                 help="Filled in for new stays."),
         Setting("checkout_time", "Usual checkout time", TIME, "11:00",
@@ -50,7 +50,7 @@ spec = PluginSpec(
                 choices=(("none", "Off"), ("unifi_access", "UniFi Access")),
                 help="Off: stays get no door PIN. UniFi Access: each guest stay gets a PIN "
                      "through an Access visitor that works from shortly before arrival to "
-                     "shortly after checkout (owner visits get none)."),
+                     "shortly after checkout (admin stays get none)."),
         Setting("access_host", "UniFi Access console", default="https://192.168.10.1:12445",
                 help="The Access developer API, https://<console>:12445 (self-signed "
                      "certificate)."),
@@ -62,7 +62,7 @@ spec = PluginSpec(
         Setting("pin_length", "PIN length", INT, 4, minimum=4, maximum=8, unit="digits",
                 help="For generated PINs."),
         Setting("pin_blocklist", "PINs never handed out", type=SECRET,
-                help="Comma-separated, e.g. the owners' and staff codes."),
+                help="Comma-separated, e.g. the household's and staff codes."),
         Setting("early_access_hours", "PIN works before arrival", INT, 2, minimum=0,
                 maximum=24, unit="hours"),
         Setting("late_access_hours", "PIN works after checkout", INT, 1, minimum=0,

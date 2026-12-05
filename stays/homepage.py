@@ -17,6 +17,14 @@ log = logging.getLogger(__name__)
 
 SOURCE_HA = "ha_sensor"
 SOURCE_APP = "app"
+# Whether each source gives every stay a stable id (``Stay.id``): the same id
+# for the same stay across edits, restarts and engine syncs, and a new id for
+# the next stay. The hub follows admin stays (signs wall screens in and out,
+# Settings -> Wall screens) only while the saved ``stay_source`` is a source
+# with stable ids; it checks for the value "app" (wallscreens.core
+# STAYS_SOURCE_WITH_IDS). This app's stays use the booking's UUID; the
+# bdl_stays sensor has no id. A new source must be added here (tests check it).
+STABLE_IDS = {SOURCE_APP: True, SOURCE_HA: False}
 DEFAULT_ENTITY = "sensor.bdl_stay_current"
 NO_STAY = "none"
 # HA reports these when AppDaemon hasn't (re)published the sensor. Treat them
@@ -101,10 +109,11 @@ def _read():
     if value.lower() == NO_STAY:
         return None
     attrs = state.get("attributes") or {}
+    # bdl_stays' sensor flags an admin stay with its "owner" attribute. It has
+    # no stay id (STABLE_IDS), so the hub never follows these admin stays.
     return Stay(
         guest=str(attrs.get("guest") or value),
         arrival=_when(attrs.get("arrival")),
         checkout=_when(attrs.get("checkout")),
-        # bdl_stays' sensor calls an owner visit "owner": an admin stay.
         admin=bool(attrs.get("owner")),
     )

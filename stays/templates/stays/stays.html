@@ -40,7 +40,7 @@
     </div>
 </div>
 
-{% if from_ha %}<div class="hst-note bad">The hub still takes the current stay from Home Assistant (bdl_stays). Stays here only fill the availability calendar until <b>Stay source</b> is set to this app in its settings.</div>{% endif %}
+{% if from_ha %}<div class="hst-note bad">The hub still takes the current stay from Home Assistant (bdl_stays). Stays here only fill the availability calendar, and wall screens can't follow admin stays, until <b>Stay source</b> is set to this app in its settings.</div>{% endif %}
 {% if ok %}<div class="hst-note ok">{{ ok }}</div>{% endif %}
 
 {% if error and open_id == "new" %}<div class="hst-note bad">{{ error }}</div>{% endif %}
@@ -59,7 +59,7 @@
                 <span class="nm">{{ s.guest }}</span>
                 <span class="dt">{{ s.arrival_label }} → {{ s.checkout_label }} · {{ s.nights }} night{{ s.nights|pluralize }}</span>
             </span>
-            {% if s.owner %}<span class="st-tag own">Owners</span>{% endif %}
+            {% if s.owner %}<span class="st-tag own">Admin stay</span>{% endif %}
             {% if s.when == "now" %}<span class="st-tag now">Here now</span>{% endif %}
             <span class="chev">›</span>
         </summary>
@@ -75,7 +75,7 @@
 <details class="hst-card st-past">
     <summary>Past {{ past_days }} days ({{ past|length }})</summary>
     {% for s in past %}
-    <div class="hst-row"><div class="lbl"><b>{{ s.guest }}</b><small>{{ s.arrival_label }} → {{ s.checkout_label }}</small></div>{% if s.owner %}<span class="st-tag own">Owners</span>{% endif %}</div>
+    <div class="hst-row"><div class="lbl"><b>{{ s.guest }}</b><small>{{ s.arrival_label }} → {{ s.checkout_label }}</small></div>{% if s.owner %}<span class="st-tag own">Admin stay</span>{% endif %}</div>
     {% endfor %}
 </details>
 {% endif %}

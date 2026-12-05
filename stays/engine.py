@@ -584,7 +584,7 @@ class Engine:
             self.recs = self.store.load()
             r = self._get(stay_id)
             if r.get("owner"):
-                raise Invalid("Owner visits don't get a door PIN.")
+                raise Invalid("Admin stays don't get a door PIN.")
             pin = re.sub(r"[\s-]", "", str(pin or ""))
             if not pin:
                 if r.get("pin_source") == "manual" or not r.get("pin"):
@@ -605,7 +605,7 @@ class Engine:
             self.recs = self.store.load()
             r = self._get(stay_id)
             if r.get("owner"):
-                raise Invalid("Owner visits don't get a door PIN.")
+                raise Invalid("Admin stays don't get a door PIN.")
             r["pin"], r["pin_source"] = self._new_auto_pin(r, now), "auto"
             log.info("%s: PIN regenerated", self._label(r))
             self.store.save(r, PIN_KEYS)
