@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bdh-app-stays"
-version = "3.0.0b6"
-description = "Black Diamond Hub app: the lodge's stays (owner visits sign the screens in as admin), availability calendar and the homepage lodge card"
+version = "3.0.0b7"
+description = "Black Diamond Hub app: the lodge's stays (staff visits sign the screens in as admin), availability calendar and the homepage lodge card"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
