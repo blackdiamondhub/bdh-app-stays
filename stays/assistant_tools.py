@@ -18,6 +18,10 @@ LIST_STAYS = "list_stays"
 ADD_STAY = "add_stay"
 CANCEL_STAY = "cancel_stay"
 MAX_LISTED = 20
+# The model-facing name for Booking.owner. add_stay still accepts the old
+# "owner" key, so callers from before the rename keep working.
+ADMIN_KEY = "admin_stay"
+LEGACY_ADMIN_KEY = "owner"
 
 
 def _now():
@@ -44,7 +48,7 @@ def tools(mode=None):
     return [
         Tool(LIST_STAYS, "List stays",
              "The lodge's stay in progress and the upcoming stays (guests, or admin stays by the household or staff): who, arrival and "
-             "checkout, nights, and each stay's id for cancel_stay. Also today's date at the lodge.",
+             "checkout, nights, notes, and each stay's id for cancel_stay. Also today's date at the lodge.",
              params=_params({}), readonly=True),
         Tool(ADD_STAY, "Add a stay",
              "Book a stay at the lodge, like the Stays page. Stays can't overlap (back-to-back is fine). "
@@ -57,10 +61,11 @@ def tools(mode=None):
                  "checkout_date": _date("checkout"),
                  "arrival_time": _clock("arrival", "arrival_time"),
                  "checkout_time": _clock("checkout", "checkout_time"),
-                 "owner": {"type": "boolean",
-                           "description": "True for an admin stay (the household or staff staying, not guests)."},
+                 ADMIN_KEY: {"type": "boolean",
+                             "description": "True for an admin stay (the household or staff staying, not guests)."},
                  "notes": {"type": "string", "maxLength": store.MAX_NOTES,
-                           "description": "Optional notes, shown only on the Stays page."},
+                           "description": "Optional notes for admins: on the Stays page and in "
+                                          "list_stays, never on the screens."},
              }, required=["guest", "arrival_date", "checkout_date"]),
              confirm=True),
         Tool(CANCEL_STAY, "Cancel a stay",
@@ -94,7 +99,7 @@ def _summary(b):
 def _list_stays(args, now):
     found = list(Booking.objects.filter(checkout__gt=now).order_by("arrival")[:MAX_LISTED + 1])
     stays = [{
-        "id": str(b.id), "guest": b.guest, "owner": b.owner,
+        "id": str(b.id), "guest": b.guest, ADMIN_KEY: b.owner,
         "in_progress": b.arrival <= now,
         "arrival": _label(b.arrival), "checkout": _label(b.checkout), "nights": _nights(b),
         **({"notes": b.notes} if b.notes else {}),
@@ -124,12 +129,18 @@ def _when(args, prefix):
     return store.lodge_time(day, at)
 
 
+def _admin(args):
+    if ADMIN_KEY in args:
+        return bool(args[ADMIN_KEY])
+    return bool(args.get(LEGACY_ADMIN_KEY))
+
+
 def _add_stay(args, now):
     arrival, checkout = _when(args, "arrival"), _when(args, "checkout")
     if checkout <= now:
         raise ToolError("That stay would already be over; check the dates.")
     try:
-        b = store.save(args["guest"], arrival, checkout, owner=bool(args.get("owner")),
+        b = store.save(args["guest"], arrival, checkout, owner=_admin(args),
                        notes=args.get("notes", ""))
     except store.Invalid as exc:
         raise ToolError(str(exc)) from None

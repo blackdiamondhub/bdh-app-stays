@@ -151,6 +151,34 @@ class LodgeCardTests(SimpleTestCase):
         self.assertEqual(c.title, "Welcome back")
         self.assertTrue(c.detail.startswith("Leaving "), c.detail)
 
+    def test_admin_stay_next_is_your_visit(self, get):
+        get.return_value = _states(**{
+            "input_select.bdl_occupancy": ("home", {}),
+            "sensor.bdl_stay_next": ("Stefan", {
+                "guest": "Stefan", "owner": True, "arrival": self._tomorrow_4pm()}),
+        })
+        c = card.lodge_card()
+        self.assertEqual((c.title, c.detail), ("Lodge empty", "Next: your visit, tomorrow, 4 PM"))
+
+    def test_home_card_never_says_admin_stay_or_owner(self, get):
+        # The card is on the kiosk home screen: the internal words for an
+        # admin stay must not reach it in any state.
+        import itertools
+        stays = [("none", {}),
+                 ("Smiths", {"guest": "Smiths", "arrival": self._tomorrow_4pm(),
+                             "checkout": self._soon(days=2)}),
+                 ("Stefan", {"guest": "Stefan", "owner": True, "arrival": self._tomorrow_4pm(),
+                             "checkout": self._soon(days=2)})]
+        for cur, nxt, occ in itertools.product(stays, stays, ("home", "away", "preheat")):
+            get.return_value = _states(**{"sensor.bdl_stay_current": cur,
+                                          "sensor.bdl_stay_next": nxt,
+                                          "input_select.bdl_occupancy": (occ, {})})
+            c = card.lodge_card()
+            text = " ".join([c.title, c.detail, *c.alerts]).lower()
+            with self.subTest(cur=cur[0], next=nxt[0], occupancy=occ):
+                self.assertNotIn("admin stay", text)
+                self.assertNotIn("owner", text)
+
     def test_unresolved_mode_issues_are_alerts(self, get):
         get.return_value = _states(**{"sensor.bdl_modes_status": (
             "failed", {"issues": ["Living room fireplace off"]})})
@@ -692,6 +720,33 @@ class AssistantToolsTests(TestCase):
                 self.run_tool("cancel_stay", stay_id=bad)
         self.assertIn("Smiths", self.run_tool("cancel_stay", stay_id=str(b.id)))
         self.assertFalse(Booking.objects.filter(id=b.id).exists())
+
+    def test_the_model_never_sees_owner(self, *_):
+        # Schemas and results go to the model and into the voice history
+        # page, so the internal field name must not leak into either.
+        import json
+        from stays import assistant_tools
+        store.save("Stefan", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11), owner=True)
+        store.save("Smiths", _at(2026, 12, 21, 16), _at(2026, 12, 23, 11), notes="Two dogs")
+        for t in assistant_tools.tools():
+            with self.subTest(t.id):
+                self.assertNotIn("owner", json.dumps(t.params).lower())
+        out = self.run_tool("list_stays")
+        self.assertNotIn("owner", json.dumps(out).lower())
+        self.assertEqual([s["admin_stay"] for s in out["stays"]], [True, False])
+        self.assertIn("Two dogs", json.dumps(out))   # notes do reach the assistant...
+        add = next(t for t in assistant_tools.tools() if t.id == "add_stay")
+        self.assertIn("list_stays", add.params["properties"]["notes"]["description"])  # ...and say so
+
+    def test_admin_stay_input_and_legacy_owner_alias(self, *_):
+        self.run_tool("add_stay", guest="Stefan", arrival_date="2026-12-18",
+                      checkout_date="2026-12-20", admin_stay=True)
+        self.run_tool("add_stay", guest="Old caller", arrival_date="2026-12-21",
+                      checkout_date="2026-12-23", owner=True)
+        self.run_tool("add_stay", guest="Smiths", arrival_date="2026-12-24",
+                      checkout_date="2026-12-26", admin_stay=False, owner=True)
+        self.assertEqual(dict(Booking.objects.values_list("guest", "owner")),
+                         {"Stefan": True, "Old caller": True, "Smiths": False})
 
 # ------------------------------------------------------- door PINs and heat
 from stays import engine, worker  # noqa: E402

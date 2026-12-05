@@ -11,7 +11,7 @@ homepage.
 Admins add, edit and cancel stays on the Stays tile (admin only; everyone
 else gets 403). A stay is a guest name, arrival and checkout
 (lodge time; new stays start at the `arrival_time` / `checkout_time`
-settings, 16:00 / 11:00), an **Admin stay** flag and private notes. Stays can't
+settings, 16:00 / 11:00), an **Admin stay** flag and notes (admins only: the Stays page and the assistant, never the screens). Stays can't
 overlap; back-to-back is fine. Each stay has a permanent UUID, so the hub and
 other apps see the same stay after its name or dates are edited. Cancelling a
 stay hides it at once everywhere (page, hook, availability calendar). While
@@ -85,9 +85,10 @@ without undoing their visitor or preheat.
 
 Only `app` gives stays **stable ids** (`homepage.STABLE_IDS`): the same id for
 the same stay after edits, restarts and engine syncs, and a new one for the
-next stay. The hub's Settings → Wall screens follows admin stays (signs the
-wall screens in as admin, and out at checkout or when a guest stay starts)
-only while `stay_source` is saved as `app`; with `ha_sensor` it can't.
+next stay. The hub needs them only for admin stays: Settings → Wall screens
+signs the wall screens in as admin for an admin stay (and out again at its
+checkout) only while `stay_source` is saved as `app`. Signing the screens out
+when a guest stay starts works with either source.
 
 An admin stay (the sensor's `owner` attribute, or the Admin stay box on the
 Stays page) is reported to the hub as an admin stay (`Stay.admin`). The hub only
