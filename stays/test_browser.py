@@ -89,15 +89,20 @@ class CheckoutFollowsArrivalTests(StaticLiveServerTestCase):
         self.pick(self.field(form, "arrival_date"), "2027-01-31")
         self.shot("arrival-picked")
         self.assertEqual(checkout.get_attribute("value"), "2027-02-01")
-        self.assertEqual(checkout.get_attribute("min"), "2027-02-01")
+        # The picker opens on the arrival day, not today: same-day stays are allowed.
+        self.assertEqual(checkout.get_attribute("min"), "2027-01-31")
 
-        # A later checkout is left alone; an arrival on or after it moves it again.
+        # A later checkout is left alone; so is a same-day one.
         self.pick(checkout, "2027-02-05")
         self.pick(self.field(form, "arrival_date"), "2027-02-02")
         self.assertEqual(checkout.get_attribute("value"), "2027-02-05")
-        self.assertEqual(checkout.get_attribute("min"), "2027-02-03")
+        self.assertEqual(checkout.get_attribute("min"), "2027-02-02")
         self.pick(self.field(form, "arrival_date"), "2027-02-05")
-        self.assertEqual(checkout.get_attribute("value"), "2027-02-06")
+        self.assertEqual(checkout.get_attribute("value"), "2027-02-05")
+        self.assertTrue(self.driver.execute_script("return arguments[0].checkValidity();", checkout))
+        # An arrival after the checkout moves it to the next day.
+        self.pick(self.field(form, "arrival_date"), "2027-02-06")
+        self.assertEqual(checkout.get_attribute("value"), "2027-02-07")
 
         # And it saves.
         self.driver.execute_script("arguments[0].requestSubmit(arguments[0].querySelector("
@@ -105,7 +110,7 @@ class CheckoutFollowsArrivalTests(StaticLiveServerTestCase):
         from selenium.webdriver.support.ui import WebDriverWait
         WebDriverWait(self.driver, 10).until(lambda d: "ok=added" in d.current_url)
         b = Booking.objects.get()
-        self.assertEqual(b.checkout.astimezone(store.tzinfo()).date(), date(2027, 2, 6))
+        self.assertEqual(b.checkout.astimezone(store.tzinfo()).date(), date(2027, 2, 7))
 
     def test_edit_forms_start_checkout_after_arrival(self):
         from selenium.webdriver.common.by import By
@@ -115,7 +120,7 @@ class CheckoutFollowsArrivalTests(StaticLiveServerTestCase):
         self.open_page()
         form = self.driver.find_element(By.XPATH, f"//input[@name='id'][@value='{b.id}']/..")
         checkout = self.field(form, "checkout_date")
-        self.assertEqual(checkout.get_attribute("min"), "2027-03-11")
+        self.assertEqual(checkout.get_attribute("min"), "2027-03-10")
         self.assertEqual(checkout.get_attribute("value"), "2027-03-14")
         self.pick(self.field(form, "arrival_date"), "2027-03-20")
         self.assertEqual(checkout.get_attribute("value"), "2027-03-21")

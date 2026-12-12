@@ -80,8 +80,8 @@
 </details>
 {% endif %}
 <script>
-// Checkout can't be before the night after arrival: the checkout picker starts
-// there, and picking an arrival moves an empty or too-early checkout to the next day.
+// The checkout picker starts on the arrival day (same-day stays are allowed), and
+// picking an arrival moves an empty or earlier checkout to the next day.
 (function () {
     function nextDay(iso) {
         var d = new Date(iso + "T00:00:00Z");
@@ -93,9 +93,9 @@
         var arrival = form.elements.arrival_date, checkout = form.elements.checkout_date;
         if (!arrival || !checkout) return;
         function sync(picked) {
-            var next = arrival.value ? nextDay(arrival.value) : "";
-            checkout.min = next;
-            if (picked && next && (!checkout.value || checkout.value < next)) checkout.value = next;
+            var day = arrival.value, next = day ? nextDay(day) : "";
+            checkout.min = next ? day : "";
+            if (picked && next && (!checkout.value || checkout.value < day)) checkout.value = next;
         }
         arrival.addEventListener("change", function () { sync(true); });
         sync(false);
