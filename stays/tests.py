@@ -628,7 +628,12 @@ class StaysPageTests(TestCase):
         self._post()
         for data, msg in [({"guest": "Joneses", "arrival_date": "2026-12-19"}, "Overlaps Smiths"),
                           ({"arrival_date": "soon"}, "Pick the arrival date"),
-                          ({"checkout_time": ""}, "Pick the checkout time")]:
+                          ({"checkout_time": ""}, "Pick the checkout time"),
+                          ({"guest": "Joneses", "arrival_date": "2027-01-10",
+                            "checkout_date": "2027-01-10", "checkout_time": "11:00"},
+                           "Checkout must be after arrival"),
+                          ({"guest": "Joneses", "arrival_date": "2027-01-10",
+                            "checkout_date": "2027-01-09"}, "Checkout must be after arrival")]:
             with self.subTest(msg):
                 r = self._post(**data)
                 self.assertContains(r, msg, status_code=400)

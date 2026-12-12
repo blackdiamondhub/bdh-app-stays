@@ -79,4 +79,27 @@
     {% endfor %}
 </details>
 {% endif %}
+<script>
+// Checkout can't be before the night after arrival: the checkout picker starts
+// there, and picking an arrival moves an empty or too-early checkout to the next day.
+(function () {
+    function nextDay(iso) {
+        var d = new Date(iso + "T00:00:00Z");
+        if (isNaN(d)) return "";
+        d.setUTCDate(d.getUTCDate() + 1);
+        return d.toISOString().slice(0, 10);
+    }
+    document.querySelectorAll("form").forEach(function (form) {
+        var arrival = form.elements.arrival_date, checkout = form.elements.checkout_date;
+        if (!arrival || !checkout) return;
+        function sync(picked) {
+            var next = arrival.value ? nextDay(arrival.value) : "";
+            checkout.min = next;
+            if (picked && next && (!checkout.value || checkout.value < next)) checkout.value = next;
+        }
+        arrival.addEventListener("change", function () { sync(true); });
+        sync(false);
+    });
+})();
+</script>
 {% endblock %}
