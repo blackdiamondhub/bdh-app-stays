@@ -79,4 +79,27 @@
     {% endfor %}
 </details>
 {% endif %}
+<script>
+// The checkout picker starts on the arrival day (same-day stays are allowed), and
+// picking an arrival moves an empty or earlier checkout to the next day.
+(function () {
+    function nextDay(iso) {
+        var d = new Date(iso + "T00:00:00Z");
+        if (isNaN(d)) return "";
+        d.setUTCDate(d.getUTCDate() + 1);
+        return d.toISOString().slice(0, 10);
+    }
+    document.querySelectorAll("form").forEach(function (form) {
+        var arrival = form.elements.arrival_date, checkout = form.elements.checkout_date;
+        if (!arrival || !checkout) return;
+        function sync(picked) {
+            var day = arrival.value, next = day ? nextDay(day) : "";
+            checkout.min = next ? day : "";
+            if (picked && next && (!checkout.value || checkout.value < day)) checkout.value = next;
+        }
+        arrival.addEventListener("change", function () { sync(true); });
+        sync(false);
+    });
+})();
+</script>
 {% endblock %}
