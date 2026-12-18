@@ -97,8 +97,23 @@ def _states(**overrides):
     return [{"entity_id": e, "state": s, "attributes": a} for e, (s, a) in base.items()]
 
 
+def _stay_source(value):
+    """Pins stay_source for the hook and the card. A value saved on the hub's
+    Settings page wins over override_settings, and the hub caches it, so an
+    earlier test that saved "app" there would otherwise leak in."""
+    def setting(app_id, key, default=None, **_kw):
+        return value if key == "stay_source" else default
+    return patch("stays.homepage.app_setting", side_effect=setting)
+
+
 @patch("stays.card.get_all_states")
 class LodgeCardTests(SimpleTestCase):
+    # The bdl_stays sensor source; LodgeCardSourceTests covers both sources.
+    def setUp(self):
+        p = _stay_source(homepage.SOURCE_HA)
+        p.start()
+        self.addCleanup(p.stop)
+
     # The hub runs in UTC; times are shown in the stay's own offset.
     def _soon(self, **delta):
         return (datetime.now(LODGE) + timedelta(**delta)).isoformat()
@@ -1227,3 +1242,163 @@ class NoOwnerWordingTests(TestCase):
             html = self.client.get(reverse("stays")).content.decode()
         self.assertIn("Admin stay", html)
         self.assertNotIn(self.WORD, self._visible(html).lower())
+
+# ------------------------------------------- the card follows stay_source
+# The lodge card and the ``stay`` hook must read the same stays: with
+# stay_source "app" the card once still read the retired bdl_stays sensors and
+# said "Lodge empty" during a booked stay. Every scenario runs for every source.
+
+def _lodge_4pm(days):
+    return datetime.combine(datetime.now(LODGE).date() + timedelta(days=days), time(16),
+                            tzinfo=LODGE)
+
+
+def _now_lodge(**delta):
+    return datetime.now(LODGE) + timedelta(**delta)
+
+
+# Each scenario: (current, next) as (guest, admin, arrival, checkout) or None,
+# plus cancelled stays that must be ignored. The card's expected title/detail
+# is the same for every source.
+CARD_SCENARIOS = {
+    "guest stay in progress": dict(
+        current=("Kenzie and Charlie", False, _now_lodge(hours=-2), _lodge_4pm(5)),
+        next=("Slivinski Family", False, _lodge_4pm(6), _lodge_4pm(8)),
+        title="Welcome, Kenzie and Charlie", detail_start="Checkout "),
+    "admin stay in progress": dict(
+        current=("Kenzie and Charlie", True, _now_lodge(hours=-2), _lodge_4pm(5)),
+        next=("Slivinski Family", False, _lodge_4pm(6), _lodge_4pm(8)),
+        title="Welcome back", detail_start="Leaving "),
+    "only a future guest stay": dict(
+        current=None, next=("Slivinski Family", False, _lodge_4pm(1), _lodge_4pm(3)),
+        title="Lodge empty", detail="Next: Slivinski Family, tomorrow, 4 PM"),
+    "only a future admin stay": dict(
+        current=None, next=("Stefan", True, _lodge_4pm(1), _lodge_4pm(3)),
+        title="Lodge empty", detail="Next: your visit, tomorrow, 4 PM"),
+    "no stays": dict(current=None, next=None, title="Lodge empty", detail="No upcoming stays"),
+}
+
+
+def _sensor(stay):
+    if stay is None:
+        return ("none", {})
+    guest, admin, arrival, checkout = stay
+    return (guest, {"guest": guest, "owner": admin, "arrival": arrival.isoformat(),
+                    "checkout": checkout.isoformat()})
+
+
+def _card_fixture_app(case):
+    for stay in (case["current"], case["next"]):
+        if stay:
+            guest, admin, arrival, checkout = stay
+            store.save(guest, arrival, checkout, owner=admin)
+    # The retired bdl_stays sensors are gone at Sun Peaks; if they were still
+    # there they must not count.
+    return {"sensor.bdl_stay_current": ("Ghost", {"guest": "Ghost"}),
+            "sensor.bdl_stay_next": ("Ghost", {"guest": "Ghost",
+                                               "arrival": _lodge_4pm(1).isoformat()})}
+
+
+def _card_fixture_ha(case):
+    return {"sensor.bdl_stay_current": _sensor(case["current"]),
+            "sensor.bdl_stay_next": _sensor(case["next"])}
+
+
+CARD_SOURCE_FIXTURES = {homepage.SOURCE_APP: _card_fixture_app,
+                        homepage.SOURCE_HA: _card_fixture_ha}
+
+
+@patch("stays.card.tzinfo", return_value=LODGE)
+@patch("stays.homepage.get_entity_state")
+@patch("stays.card.get_all_states")
+class LodgeCardSourceTests(TestCase):
+    def _run(self, source, case, get_all, get_one, occupancy="home"):
+        Booking.all_objects.all().delete()
+        sensors = CARD_SOURCE_FIXTURES[source](case)
+        states = _states(**sensors, **{"input_select.bdl_occupancy": (occupancy, {})})
+        get_all.return_value = states
+        get_one.side_effect = lambda e: next((s for s in states if s["entity_id"] == e), None)
+        with _stay_source(source):
+            return card.lodge_card(), homepage.current_stay()
+
+    def test_every_source_has_a_fixture(self, *_):
+        self.assertEqual(set(CARD_SOURCE_FIXTURES), set(homepage.STABLE_IDS))
+
+    def test_card_and_stay_hook_agree_for_every_source(self, get_all, get_one, _tz):
+        for source in CARD_SOURCE_FIXTURES:
+            for name, case in CARD_SCENARIOS.items():
+                with self.subTest(source=source, scenario=name):
+                    c, stay = self._run(source, case, get_all, get_one)
+                    self.assertEqual(c.title, case["title"])
+                    if "detail" in case:
+                        self.assertEqual(c.detail, case["detail"])
+                    else:
+                        self.assertTrue(c.detail.startswith(case["detail_start"]), c.detail)
+                    # The hook and the card agree on whether, and who, is staying.
+                    if case["current"]:
+                        guest, admin = case["current"][:2]
+                        self.assertIsNotNone(stay)
+                        self.assertEqual((stay.guest, stay.admin), (guest, admin))
+                    else:
+                        self.assertIsNone(stay)
+
+    def test_checkout_shown_in_lodge_time_for_every_source(self, get_all, get_one, _tz):
+        # 11 AM at the lodge is 6 PM UTC: a UTC time on the card is a bug.
+        checkout = datetime.combine(datetime.now(LODGE).date() + timedelta(days=3), time(11),
+                                    tzinfo=LODGE)
+        case = dict(current=("Smiths", False, _now_lodge(hours=-2), checkout), next=None)
+        day = f"{checkout:%a %b} {checkout.day}"
+        for source in CARD_SOURCE_FIXTURES:
+            with self.subTest(source=source):
+                c, _stay = self._run(source, case, get_all, get_one)
+                self.assertEqual(c.detail, f"Checkout {day}, 11 AM")
+
+    def test_preheat_names_the_next_stay_for_every_source(self, get_all, get_one, _tz):
+        case = CARD_SCENARIOS["only a future guest stay"]
+        for source in CARD_SOURCE_FIXTURES:
+            with self.subTest(source=source):
+                c, _stay = self._run(source, case, get_all, get_one, occupancy="preheat")
+                self.assertEqual((c.title, c.detail, c.level),
+                                 ("Preheating for Slivinski Family", "Ready tomorrow, 4 PM", ON))
+
+    def test_cancelled_stays_are_ignored(self, get_all, get_one, _tz):
+        now = datetime.now(timezone.utc)
+        for when in ((now - timedelta(hours=2), now + timedelta(days=2)),   # in progress
+                     (now + timedelta(days=3), now + timedelta(days=5))):   # next
+            b = store.save("Cancelled", *when)
+            Booking.all_objects.filter(id=b.id).update(cancelled=now)
+        get_all.return_value = _states(**{"input_select.bdl_occupancy": ("home", {})})
+        with _stay_source(homepage.SOURCE_APP):
+            c = card.lodge_card()
+            self.assertIsNone(homepage.current_stay())
+        self.assertEqual((c.title, c.detail), ("Lodge empty", "No upcoming stays"))
+        self.assertIsNone(store.upcoming())
+
+    def test_app_source_never_reads_the_stay_sensors(self, get_all, get_one, _tz):
+        case = CARD_SCENARIOS["guest stay in progress"]
+        with patch("stays.card._stay", wraps=card._stay) as read_sensor:
+            c, _stay = self._run(homepage.SOURCE_APP, case, get_all, get_one)
+        read_sensor.assert_not_called()
+        get_one.assert_not_called()
+        self.assertNotIn("Ghost", c.title + c.detail)
+
+    def test_card_never_says_owner_for_any_source(self, get_all, get_one, _tz):
+        for source in CARD_SOURCE_FIXTURES:
+            for name, case in CARD_SCENARIOS.items():
+                for occupancy in ("home", "away", "preheat"):
+                    with self.subTest(source=source, scenario=name, occupancy=occupancy):
+                        c, _stay = self._run(source, case, get_all, get_one, occupancy)
+                        text = " ".join([c.title, c.detail, *c.alerts]).lower()
+                        self.assertNotIn("owner", text)
+                        self.assertNotIn("admin stay", text)
+
+
+class UpcomingStoreTests(TestCase):
+    def test_upcoming_is_the_next_arrival_after_now(self):
+        a = store.save("Smiths", _at(2026, 12, 18, 16), _at(2026, 12, 20, 11))
+        b = store.save("Joneses", _at(2026, 12, 20, 11), _at(2026, 12, 22, 11))
+        store.save("Later", _at(2026, 12, 23, 16), _at(2026, 12, 25, 11))
+        self.assertEqual(store.upcoming(_at(2026, 12, 17)), a)
+        self.assertEqual(store.upcoming(_at(2026, 12, 18, 16)), b)   # a is current, not next
+        self.assertEqual(store.current(_at(2026, 12, 20, 11)), b)
+        self.assertIsNone(store.upcoming(_at(2026, 12, 23, 16)))

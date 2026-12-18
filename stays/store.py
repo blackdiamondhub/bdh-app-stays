@@ -50,6 +50,12 @@ def current(now=None):
     return Booking.objects.filter(arrival__lte=now, checkout__gt=now).order_by("arrival").first()
 
 
+def upcoming(now=None):
+    """The next stay to arrive after ``now`` (not the one in progress)."""
+    now = now or _now()
+    return Booking.objects.filter(arrival__gt=now).order_by("arrival").first()
+
+
 def overlapping(arrival, checkout, exclude=None):
     found = Booking.objects.filter(arrival__lt=checkout, checkout__gt=arrival)
     return found.exclude(id=exclude) if exclude else found

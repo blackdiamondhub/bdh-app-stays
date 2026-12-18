@@ -1,15 +1,18 @@
 """The lodge card: who's here (or that nobody is), temperatures and problems.
 
-Reads the Stays sensors, the bdl_modes executor's status and occupancy, and a
-few temperatures from Home Assistant in a single request.
+The current and next stay come from the same place as the ``stay`` hook
+(``homepage.source()``): this app's bookings, or the bdl_stays sensors in Home
+Assistant. The bdl_modes executor's status, occupancy and a few temperatures
+always come from Home Assistant, in a single request.
 """
 from datetime import datetime, timedelta
 
 from bdh_sdk import INFO, ON, WARN, Card, Reading
 from bdh_sdk.ha import get_all_states
+from bdh_sdk.location import tzinfo
 from bdh_sdk.settings import app_setting
 
-from .homepage import NO_STAY, UNKNOWN, _when, entity
+from .homepage import NO_STAY, SOURCE_APP, UNKNOWN, _when, entity, source
 
 DEFAULTS = {
     "next_entity": "sensor.bdl_stay_next",
@@ -47,6 +50,28 @@ def _stay(states, entity_id):
         "arrival": _when(attrs.get("arrival")),
         "checkout": _when(attrs.get("checkout")),
     }
+
+
+def _booking(booking, tz):
+    if booking is None:
+        return None
+    # Stored in UTC: shown in the lodge's time zone.
+    return {
+        "guest": booking.guest,
+        "owner": booking.owner,
+        "arrival": booking.arrival.astimezone(tz),
+        "checkout": booking.checkout.astimezone(tz),
+    }
+
+
+def _stays(states):
+    """(current, next) stay, from the same source as the ``stay`` hook."""
+    if source() == SOURCE_APP:
+        from . import store
+
+        now, tz = store._now(), tzinfo()
+        return _booking(store.current(now), tz), _booking(store.upcoming(now), tz)
+    return _stay(states, entity()), _stay(states, _setting("next_entity"))
 
 
 def _celsius(state):
@@ -87,7 +112,7 @@ def _readings(states):
 
 def _header(states):
     """(title, detail, level) for the lodge's current state."""
-    current = _stay(states, entity())
+    current, upcoming = _stays(states)
     if current:
         leaving = _when_text(current["checkout"])
         if current["owner"]:
@@ -95,7 +120,6 @@ def _header(states):
         return (f"Welcome, {current['guest']}",
                 f"Checkout {leaving}" if leaving else "", INFO)
 
-    upcoming = _stay(states, _setting("next_entity"))
     occupancy = _value(states, _setting("occupancy_entity")).lower()
     if occupancy == "preheat":
         who = "your visit" if upcoming and upcoming["owner"] else \
