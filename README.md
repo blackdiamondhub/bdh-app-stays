@@ -111,7 +111,13 @@ published when its content changes.
 
 ## Lodge card
 
-The `card` hook reads all HA states in one request and shows:
+The `card` hook takes the current and next stay from the same place as the
+`stay` hook (`stay_source`): this app's stays, shown in the hub's time zone,
+or the bdl_stays sensors (`BDH_STAYS_ENTITY`, `BDH_STAYS_NEXT_ENTITY`).
+Occupancy, readings and alerts come from HA, in one request. With this app as
+the source an HA outage (HA or the broker unavailable or timing out) leaves
+those out and still shows the stay; a refused or malformed HA answer still
+fails the card. It shows:
 
 | Lodge state | Title | Detail |
 |---|---|---|
@@ -152,8 +158,8 @@ include Stays.
 
 | Setting | Default | |
 |---|---|---|
-| `BDH_STAYS_ENTITY` | `sensor.bdl_stay_current` | HA entity to read |
-| `BDH_STAYS_NEXT_ENTITY` | `sensor.bdl_stay_next` | next stay |
+| `BDH_STAYS_ENTITY` | `sensor.bdl_stay_current` | HA entity to read (`stay_source` = `ha_sensor`) |
+| `BDH_STAYS_NEXT_ENTITY` | `sensor.bdl_stay_next` | next stay (`stay_source` = `ha_sensor`) |
 | `BDH_STAYS_MODES_ENTITY` | `sensor.bdl_modes_status` | source of alerts |
 | `BDH_STAYS_OCCUPANCY_ENTITY` | `input_select.bdl_occupancy` | home / preheat / away |
 | `BDH_STAYS_HOT_TUB_ENTITY` | `sensor.hot_tub_current_temperature` | |
