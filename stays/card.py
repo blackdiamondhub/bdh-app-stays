@@ -9,13 +9,17 @@ import logging
 from datetime import datetime, timedelta, timezone
 
 from bdh_sdk import INFO, ON, WARN, Card, Reading
-from bdh_sdk.ha import get_all_states
+from bdh_sdk.ha import HAError, get_all_states
 from bdh_sdk.location import tzinfo
+from bdh_sdk.rpc import BrokerError, PermissionDenied
 from bdh_sdk.settings import app_setting
 
 from .homepage import NO_STAY, SOURCE_APP, UNKNOWN, _when, entity, source
 
 log = logging.getLogger(__name__)
+
+# The broker error codes that mean HA can't be reached right now.
+OUTAGE_CODES = frozenset({"unavailable", "timeout"})
 
 DEFAULTS = {
     "next_entity": "sensor.bdl_stay_next",
@@ -150,19 +154,31 @@ def _header(states):
     return title, detail, INFO
 
 
+def _ha_down(exc):
+    """Whether ``exc`` means HA (or the broker in front of it) is down or slow,
+    as opposed to a refusal or a bug."""
+    if isinstance(exc, PermissionDenied):
+        return False
+    if isinstance(exc, HAError):
+        return True
+    return isinstance(exc, BrokerError) and exc.code in OUTAGE_CODES
+
+
 def _ha_states():
     """All HA states by entity id. With this app as the stay source the card
     doesn't need HA for who's staying, so an HA outage leaves out only the
     HA parts (readings, alerts, preheat/vacation); with the bdl_stays sensors
-    it fails as before."""
+    it fails as before. Only an outage is caught: a refusal or a malformed
+    answer still fails the card."""
     try:
-        return {s["entity_id"]: s for s in get_all_states()}
-    except Exception:  # noqa: BLE001 - HA down, unreachable or the broker failed
-        if source() != SOURCE_APP:
+        states = get_all_states()
+    except (HAError, BrokerError) as exc:
+        if source() != SOURCE_APP or not _ha_down(exc):
             raise
-        log.warning("lodge card: Home Assistant unavailable; showing the stays only")
+        log.warning("lodge card: Home Assistant unavailable (%s); showing the stays only",
+                    type(exc).__name__)
         return {}
-
+    return {s["entity_id"]: s for s in states}
 
 def lodge_card():
     states = _ha_states()

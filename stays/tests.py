@@ -1044,30 +1044,36 @@ class StaysPagePinTests(TestCase):
         self.settings.start()
 
     def test_pin_never_in_the_hook_or_the_share(self, *_):
-        # Checked field by field: a raw substring search on a 4-digit PIN also
-        # hits timestamps and hashes (DTSTAMP 00:48:26Z once matched "4826").
-        pin = "4826"
-        Booking.objects.update(arrival=datetime.now(timezone.utc) - timedelta(hours=1))
-        with patch("stays.homepage.app_setting", return_value="app"):
-            stay = homepage.current_stay()
-        self.assertEqual(stay.id, str(self.b.id))   # the booking's UUID, nothing else
-        self.assertNotIn(pin, stay.guest)
-        self.assertEqual({type(stay.arrival), type(stay.checkout)}, {datetime})
-        # The share: machine-made fields must have their exact form (so
-        # nothing can hide in them); every other value must not hold the PIN.
-        fixed = {"UID": r"[0-9a-f]{32}@stays\.bdh",
-                 "DTSTAMP": r"\d{8}T\d{6}Z",
-                 "DTSTART;VALUE=DATE": r"\d{8}", "DTEND;VALUE=DATE": r"\d{8}"}
-        lines = availability.feed().decode().replace("\r\n ", "").split("\r\n")
-        self.assertIn("SUMMARY:Booked", lines)
-        for line in filter(None, lines):
-            name, _, value = line.partition(":")
-            with self.subTest(line=line):
-                if name in fixed:
-                    self.assertRegex(value, rf"^{fixed[name]}$")
-                else:
-                    self.assertNotIn(pin, value)
+        # Invariance: with the clock, the stay id and the share's salt fixed,
+        # the hook and the share are byte-for-byte the same whatever the PIN,
+        # so no field (UID and DTSTAMP included) can depend on it. Then, the
+        # output being fixed, a plain search for each PIN is deterministic.
+        import uuid
+        now = datetime(2026, 12, 17, 23, 5, 7, tzinfo=timezone.utc)
+        Booking.all_objects.all().delete()
+        b = Booking.objects.create(
+            id=uuid.UUID("0f1e2d3c-4b5a-4968-8778-695a4b3c2d1e"), guest="Smiths",
+            arrival=now - timedelta(hours=1), checkout=now + timedelta(days=2),
+            access_status="active")
 
+        def render(pin):
+            Booking.objects.filter(id=b.id).update(pin=pin)
+            with patch("stays.homepage.app_setting", return_value="app"), \
+                    patch("stays.store._now", return_value=now), \
+                    patch("stays.availability._salt", return_value="fixed-salt"), \
+                    patch("stays.availability.tzinfo", return_value=VANCOUVER):
+                stay = homepage.current_stay()
+                return repr(stay), availability.feed(now=now).decode()
+
+        first, second = render("4826"), render("9753")
+        self.assertEqual(first, second)
+        hook, share = first
+        self.assertIn("Smiths", hook)
+        self.assertIn("SUMMARY:Booked", share)
+        for pin in ("4826", "9753"):
+            with self.subTest(pin=pin):
+                self.assertNotIn(pin, hook)
+                self.assertNotIn(pin, share)
 
 # --------------------------------------------------------------- stay ids
 # The hub follows admin stays (signs enrolled wall screens in as admin, and
@@ -1404,15 +1410,22 @@ class LodgeCardSourceTests(TestCase):
     def test_ha_outage_keeps_the_stay_with_the_app_source(self, get_all, get_one, _tz):
         # Home Assistant down: the bookings are still shown (in lodge time);
         # readings, alerts and preheat/vacation, which need HA, are left out.
+        # The errors are the ones the SDK raises: HAError in the hub, and from
+        # the broker HAError (its "ha_error") or BrokerError unavailable/timeout.
         from bdh_sdk.ha import HAError
+        from bdh_sdk.rpc import BrokerError
 
+        outages = (HAError("states fetch failed: token=secret"),
+                   BrokerError("connection refused", "unavailable", maybe_sent=False),
+                   BrokerError("ha.get_all_states: timed out", "timeout", maybe_sent=True))
         for name, case in CARD_SCENARIOS.items():
-            for error in (HAError("down"), RuntimeError("broker down")):
-                with self.subTest(scenario=name, error=type(error).__name__):
+            for error in outages:
+                label = f"{type(error).__name__}:{getattr(error, 'code', '')}"
+                with self.subTest(scenario=name, error=label):
                     self._run(homepage.SOURCE_APP, case, get_all, get_one)
                     get_all.side_effect = error
                     with _stay_source(homepage.SOURCE_APP), \
-                            self.assertLogs("stays.card", "WARNING"):
+                            self.assertLogs("stays.card", "WARNING") as logs:
                         c = card.lodge_card()
                     get_all.side_effect = None
                     self.assertEqual(c.title, case["title"])
@@ -1421,15 +1434,50 @@ class LodgeCardSourceTests(TestCase):
                     else:
                         self.assertTrue(c.detail.startswith(case["detail_start"]), c.detail)
                     self.assertEqual((c.readings, c.alerts, c.level), ((), (), INFO))
+                    # The error's text (which may hold a URL or token) isn't logged.
+                    self.assertNotIn(str(error), "\n".join(logs.output))
+
+    def test_only_an_outage_is_caught_with_the_app_source(self, get_all, get_one, _tz):
+        # A refusal, another broker error or a malformed answer is a bug or a
+        # setup problem, not HA being down: the card still fails.
+        from bdh_sdk.rpc import BrokerError, PermissionDenied
+
+        case = CARD_SCENARIOS["guest stay in progress"]
+        failures = {
+            "forbidden": (PermissionDenied("not granted", "forbidden", 403), PermissionDenied),
+            "forbidden, outage code": (PermissionDenied("no", "unavailable", 403), PermissionDenied),
+            "bad broker answer": (BrokerError("unreadable", "bad_response", 200), BrokerError),
+            "not installed": (BrokerError("no rpc", "not_installed"), BrokerError),
+            "bug": (ValueError("bug"), ValueError),
+        }
+        malformed = {
+            "state without an id": ([{"state": "on"}], KeyError),
+            "not a list of states": ([None], TypeError),
+            "not a list": (42, TypeError),
+        }
+        self._run(homepage.SOURCE_APP, case, get_all, get_one)
+        for name, (error, kind) in failures.items():
+            with self.subTest(name), _stay_source(homepage.SOURCE_APP):
+                get_all.side_effect = error
+                with self.assertRaises(kind):
+                    card.lodge_card()
+        get_all.side_effect = None
+        for name, (answer, kind) in malformed.items():
+            with self.subTest(name), _stay_source(homepage.SOURCE_APP):
+                get_all.return_value = answer
+                with self.assertRaises(kind):
+                    card.lodge_card()
 
     def test_ha_outage_still_fails_with_the_sensor_source(self, get_all, get_one, _tz):
         # The bdl_stays sensors are the stay: no card beats a wrong "Lodge empty".
         from bdh_sdk.ha import HAError
+        from bdh_sdk.rpc import BrokerError
 
-        get_all.side_effect = HAError("down")
-        with _stay_source(homepage.SOURCE_HA), self.assertRaises(HAError):
-            card.lodge_card()
-
+        for error in (HAError("down"), BrokerError("refused", "unavailable")):
+            with self.subTest(type(error).__name__), _stay_source(homepage.SOURCE_HA):
+                get_all.side_effect = error
+                with self.assertRaises(type(error)):
+                    card.lodge_card()
     def test_next_stay_only_looked_up_when_shown(self, get_all, get_one, _tz):
         case = CARD_SCENARIOS["guest stay in progress"]
         with patch("stays.store.upcoming", wraps=store.upcoming) as upcoming:

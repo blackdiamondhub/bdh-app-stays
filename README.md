@@ -115,7 +115,9 @@ The `card` hook takes the current and next stay from the same place as the
 `stay` hook (`stay_source`): this app's stays, shown in the hub's time zone,
 or the bdl_stays sensors (`BDH_STAYS_ENTITY`, `BDH_STAYS_NEXT_ENTITY`).
 Occupancy, readings and alerts come from HA, in one request. With this app as
-the source an HA outage leaves those out and still shows the stay. It shows:
+the source an HA outage (HA or the broker unavailable or timing out) leaves
+those out and still shows the stay; a refused or malformed HA answer still
+fails the card. It shows:
 
 | Lodge state | Title | Detail |
 |---|---|---|
