@@ -98,9 +98,9 @@ def _states(**overrides):
 
 
 def _stay_source(value):
-    """Pins stay_source for the hook and the card. A value saved on the hub's
-    Settings page wins over override_settings, and the hub caches it, so an
-    earlier test that saved "app" there would otherwise leak in."""
+    """Pins stay_source for the hook and the card in tests parametrised by
+    source (a value saved on the hub's Settings page wins over
+    override_settings)."""
     def setting(app_id, key, default=None, **_kw):
         return value if key == "stay_source" else default
     return patch("stays.homepage.app_setting", side_effect=setting)
@@ -108,12 +108,6 @@ def _stay_source(value):
 
 @patch("stays.card.get_all_states")
 class LodgeCardTests(SimpleTestCase):
-    # The bdl_stays sensor source; LodgeCardSourceTests covers both sources.
-    def setUp(self):
-        p = _stay_source(homepage.SOURCE_HA)
-        p.start()
-        self.addCleanup(p.stop)
-
     # The hub runs in UTC; times are shown in the stay's own offset.
     def _soon(self, **delta):
         return (datetime.now(LODGE) + timedelta(**delta)).isoformat()
@@ -1050,11 +1044,29 @@ class StaysPagePinTests(TestCase):
         self.settings.start()
 
     def test_pin_never_in_the_hook_or_the_share(self, *_):
+        # Checked field by field: a raw substring search on a 4-digit PIN also
+        # hits timestamps and hashes (DTSTAMP 00:48:26Z once matched "4826").
+        pin = "4826"
         Booking.objects.update(arrival=datetime.now(timezone.utc) - timedelta(hours=1))
         with patch("stays.homepage.app_setting", return_value="app"):
             stay = homepage.current_stay()
-        self.assertNotIn("4826", repr(stay))
-        self.assertNotIn(b"4826", availability.feed())
+        self.assertEqual(stay.id, str(self.b.id))   # the booking's UUID, nothing else
+        self.assertNotIn(pin, stay.guest)
+        self.assertEqual({type(stay.arrival), type(stay.checkout)}, {datetime})
+        # The share: machine-made fields must have their exact form (so
+        # nothing can hide in them); every other value must not hold the PIN.
+        fixed = {"UID": r"[0-9a-f]{32}@stays\.bdh",
+                 "DTSTAMP": r"\d{8}T\d{6}Z",
+                 "DTSTART;VALUE=DATE": r"\d{8}", "DTEND;VALUE=DATE": r"\d{8}"}
+        lines = availability.feed().decode().replace("\r\n ", "").split("\r\n")
+        self.assertIn("SUMMARY:Booked", lines)
+        for line in filter(None, lines):
+            name, _, value = line.partition(":")
+            with self.subTest(line=line):
+                if name in fixed:
+                    self.assertRegex(value, rf"^{fixed[name]}$")
+                else:
+                    self.assertNotIn(pin, value)
 
 
 # --------------------------------------------------------------- stay ids
@@ -1167,8 +1179,15 @@ class HubWallScreenStayTests(TransactionTestCase):
     Committed rows: the hub runs the stay hook on a pool thread."""
 
     def setUp(self):
+        from hub_settings import store as hub_settings
+
         cache.clear()
+        hub_settings.clear()
         self.addCleanup(cache.clear)
+        # The stay_source saved here sits in the hub's in-process settings
+        # cache; the database flush after the test doesn't clear it (no
+        # signals), so without this it leaks into every later test.
+        self.addCleanup(hub_settings.clear)
 
     def test_admin_stay_from_this_app_is_followed_with_its_id(self, get):
         from wallscreens import core
@@ -1248,13 +1267,17 @@ class NoOwnerWordingTests(TestCase):
 # stay_source "app" the card once still read the retired bdl_stays sensors and
 # said "Lodge empty" during a booked stay. Every scenario runs for every source.
 
+# A fixed clock for these tests (a Thursday afternoon at the lodge), so
+# "today"/"tomorrow" can't flip at midnight mid-run.
+CARD_NOW = datetime(2026, 12, 17, 16, 30, tzinfo=LODGE)
+
+
 def _lodge_4pm(days):
-    return datetime.combine(datetime.now(LODGE).date() + timedelta(days=days), time(16),
-                            tzinfo=LODGE)
+    return datetime.combine(CARD_NOW.date() + timedelta(days=days), time(16), tzinfo=LODGE)
 
 
 def _now_lodge(**delta):
-    return datetime.now(LODGE) + timedelta(**delta)
+    return CARD_NOW + timedelta(**delta)
 
 
 # Each scenario: (current, next) as (guest, admin, arrival, checkout) or None,
@@ -1312,6 +1335,12 @@ CARD_SOURCE_FIXTURES = {homepage.SOURCE_APP: _card_fixture_app,
 @patch("stays.homepage.get_entity_state")
 @patch("stays.card.get_all_states")
 class LodgeCardSourceTests(TestCase):
+    def setUp(self):
+        for target in ("stays.card._now", "stays.store._now"):
+            p = patch(target, return_value=CARD_NOW.astimezone(timezone.utc))
+            p.start()
+            self.addCleanup(p.stop)
+
     def _run(self, source, case, get_all, get_one, occupancy="home"):
         Booking.all_objects.all().delete()
         sensors = CARD_SOURCE_FIXTURES[source](case)
@@ -1344,14 +1373,12 @@ class LodgeCardSourceTests(TestCase):
 
     def test_checkout_shown_in_lodge_time_for_every_source(self, get_all, get_one, _tz):
         # 11 AM at the lodge is 6 PM UTC: a UTC time on the card is a bug.
-        checkout = datetime.combine(datetime.now(LODGE).date() + timedelta(days=3), time(11),
-                                    tzinfo=LODGE)
+        checkout = datetime.combine(CARD_NOW.date() + timedelta(days=3), time(11), tzinfo=LODGE)
         case = dict(current=("Smiths", False, _now_lodge(hours=-2), checkout), next=None)
-        day = f"{checkout:%a %b} {checkout.day}"
         for source in CARD_SOURCE_FIXTURES:
             with self.subTest(source=source):
                 c, _stay = self._run(source, case, get_all, get_one)
-                self.assertEqual(c.detail, f"Checkout {day}, 11 AM")
+                self.assertEqual(c.detail, "Checkout Sun Dec 20, 11 AM")
 
     def test_preheat_names_the_next_stay_for_every_source(self, get_all, get_one, _tz):
         case = CARD_SCENARIOS["only a future guest stay"]
@@ -1362,7 +1389,7 @@ class LodgeCardSourceTests(TestCase):
                                  ("Preheating for Slivinski Family", "Ready tomorrow, 4 PM", ON))
 
     def test_cancelled_stays_are_ignored(self, get_all, get_one, _tz):
-        now = datetime.now(timezone.utc)
+        now = CARD_NOW
         for when in ((now - timedelta(hours=2), now + timedelta(days=2)),   # in progress
                      (now + timedelta(days=3), now + timedelta(days=5))):   # next
             b = store.save("Cancelled", *when)
@@ -1373,6 +1400,44 @@ class LodgeCardSourceTests(TestCase):
             self.assertIsNone(homepage.current_stay())
         self.assertEqual((c.title, c.detail), ("Lodge empty", "No upcoming stays"))
         self.assertIsNone(store.upcoming())
+
+    def test_ha_outage_keeps_the_stay_with_the_app_source(self, get_all, get_one, _tz):
+        # Home Assistant down: the bookings are still shown (in lodge time);
+        # readings, alerts and preheat/vacation, which need HA, are left out.
+        from bdh_sdk.ha import HAError
+
+        for name, case in CARD_SCENARIOS.items():
+            for error in (HAError("down"), RuntimeError("broker down")):
+                with self.subTest(scenario=name, error=type(error).__name__):
+                    self._run(homepage.SOURCE_APP, case, get_all, get_one)
+                    get_all.side_effect = error
+                    with _stay_source(homepage.SOURCE_APP), \
+                            self.assertLogs("stays.card", "WARNING"):
+                        c = card.lodge_card()
+                    get_all.side_effect = None
+                    self.assertEqual(c.title, case["title"])
+                    if "detail" in case:
+                        self.assertEqual(c.detail, case["detail"])
+                    else:
+                        self.assertTrue(c.detail.startswith(case["detail_start"]), c.detail)
+                    self.assertEqual((c.readings, c.alerts, c.level), ((), (), INFO))
+
+    def test_ha_outage_still_fails_with_the_sensor_source(self, get_all, get_one, _tz):
+        # The bdl_stays sensors are the stay: no card beats a wrong "Lodge empty".
+        from bdh_sdk.ha import HAError
+
+        get_all.side_effect = HAError("down")
+        with _stay_source(homepage.SOURCE_HA), self.assertRaises(HAError):
+            card.lodge_card()
+
+    def test_next_stay_only_looked_up_when_shown(self, get_all, get_one, _tz):
+        case = CARD_SCENARIOS["guest stay in progress"]
+        with patch("stays.store.upcoming", wraps=store.upcoming) as upcoming:
+            self._run(homepage.SOURCE_APP, case, get_all, get_one)
+            upcoming.assert_not_called()
+            self._run(homepage.SOURCE_APP, CARD_SCENARIOS["only a future guest stay"],
+                      get_all, get_one)
+            upcoming.assert_called_once()
 
     def test_app_source_never_reads_the_stay_sensors(self, get_all, get_one, _tz):
         case = CARD_SCENARIOS["guest stay in progress"]
