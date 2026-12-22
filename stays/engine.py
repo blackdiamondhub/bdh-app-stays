@@ -273,7 +273,7 @@ class Engine:
         if self.modes is not None:
             self._modes_pass(now)
         for r in self.recs:
-            if r.get("cancelled") and self._clean(r):
+            if r.get("cancelled") and self._clean(r, now):
                 with LOCK:
                     self.store.finalize(r["id"])
                 for kind in list(r.get("notified") or ()):
@@ -313,9 +313,13 @@ class Engine:
             raise value
         return value
 
-    def _clean(self, r):
-        """A cancelled stay has nothing left in Access or bdl_modes."""
+    def _clean(self, r, now):
+        """A cancelled stay has nothing left in Access or bdl_modes (and the
+        vacation that withdrew its preheat has settled)."""
         if self.access is not None and r.get("visitor_id"):
+            return False
+        at = self._withdrawn_vac_at(r)
+        if at and now - at < self.cfg["preheat_settle_min"] * 60:
             return False
         p = (r.get("modes") or {}).get("preheat")
         return not (self.modes is not None and p and p.get("owned") and not p.get("withdrawn"))
@@ -421,7 +425,7 @@ class Engine:
         raise RuntimeError("no free PIN after 3 tries")
 
     # ---------------------------------------------------------------- modes
-    def _withdraw_preheat(self, r, occupied=False):
+    def _withdraw_preheat(self, r, now, occupied=False):
         """A cancelled stay's preheat: cancel it if nothing has run yet, or
         send vacation to undo a ramp already under way (unless another stay
         is in the lodge). Only the bdl_modes operation this app started is
@@ -442,7 +446,7 @@ class Engine:
             if started and not occupied:
                 self.modes.command("vacation", request_id="%s:withdraw:%s:%d" % (
                     REQUEST_PREFIX, r["id"], p["arrival"]))
-                p["withdrawn"] = "vacation"
+                p["withdrawn"], p["withdrawn_at"] = "vacation", now
             else:
                 self.modes.command("cancel")
                 p["withdrawn"] = "cancel"
@@ -453,6 +457,22 @@ class Engine:
         self._ok(r, "preheat_orphan")
         log.info("%s: cancelled; bdl_modes %s (preheat withdrawn)", label, p["withdrawn"])
         return p["withdrawn"] == "vacation"
+
+    @staticmethod
+    def _withdrawn_vac_at(r):
+        p = (r.get("modes") or {}).get("preheat") or {}
+        return p.get("withdrawn_at") if p.get("withdrawn") == "vacation" else None
+
+    def _preheats_undone(self, live, now):
+        """A vacation this app just sent replaces any preheat it had started
+        for a later stay. Forget those, so it isn't mistaken for a manual
+        override and the stay gets one new preheat after the settle."""
+        for o in live:
+            p = o["modes"].get("preheat")
+            if o["arrival"] > now and p and p.get("owned"):
+                o["modes"].pop("preheat")
+                log.info("%s: our vacation replaced its preheat; preheating again after "
+                         "the settle", self._label(o))
 
     def _day(self, ts):
         """The lodge-local calendar date of ``ts``."""
@@ -475,9 +495,14 @@ class Engine:
         withdrew_vac = False
         for r in self.recs:
             if r.get("cancelled"):
-                withdrew_vac = bool(self._withdraw_preheat(r, bool(current))) or withdrew_vac
+                withdrew_vac = bool(self._withdraw_preheat(r, now, bool(current))) or withdrew_vac
+        if withdrew_vac:
+            self._preheats_undone(live, now)
         delay = self.cfg["vacation_delay_h"] * H
-        vacation_pending, last_vac = False, None
+        vacation_pending = False
+        # A withdrawal's vacation settles like a checkout's (the cancelled
+        # record is kept until then, see _clean).
+        last_vac = max([self._withdrawn_vac_at(r) or 0 for r in self.recs] or [0]) or None
         for r in sorted(live, key=lambda x: x["checkout"]):
             if r["checkout"] > now:
                 continue
@@ -514,6 +539,7 @@ class Engine:
                                 request_id="%s:vacation:%s:%d" % (
                                     REQUEST_PREFIX, r["id"], r["checkout"])):
                 last_vac = now
+                self._preheats_undone(live, now)
             else:
                 vacation_pending = True     # failed: retried next tick
         upcoming = sorted([r for r in live if r["arrival"] > now], key=lambda x: x["arrival"])
