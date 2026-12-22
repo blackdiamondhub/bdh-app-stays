@@ -85,12 +85,16 @@ class ModesError(Exception):
 class FakeModes:
     def __init__(self):
         self.active = None
+        self.occupancy = "away"     # status()'s top-level "occupancy": home / preheat / away
         self.cmds = []
         self.fail = None
+        self.status_fail = None
         self.n = 0
 
     def status(self):
-        return {"active": self.active}
+        if self.status_fail:
+            raise ModesError(self.status_fail)
+        return {"active": self.active, "occupancy": self.occupancy}
 
     def command(self, cmd, **data):
         if self.fail:
@@ -98,6 +102,7 @@ class FakeModes:
         self.cmds.append((cmd, data))
         self.n += 1
         if cmd == "preheat":
+            self.occupancy = "preheat"
             self.active = {"id": "op%d" % self.n, "kind": "preheat", "status": "scheduled",
                            "groups": [{"status": "pending"}, {"status": "pending"}],
                            "arrival": dt.datetime.fromisoformat(data["arrival"]).timestamp()}
@@ -106,6 +111,7 @@ class FakeModes:
         elif cmd == "cancel":
             self.active["status"] = "cancelled"
         else:
+            self.occupancy = {"vacation": "away", "home": "home"}.get(cmd, self.occupancy)
             self.active = {"id": "op%d" % self.n, "kind": cmd, "status": "running"}
         return {"active": self.active}
 
@@ -563,13 +569,164 @@ class ModesTests(Base):
 
     def test_gap_vacation_then_preheat_after_settle(self):
         self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
-        self.add("u2", "B", ts(12, 4, 17), ts(12, 6, 11))       # 30 h gap
+        self.add("u2", "B", ts(12, 5, 9), ts(12, 6, 11))        # two days later (46 h)
         self.tick(ts(12, 3, 12))
         self.assertEqual(self.cmds(), ["vacation"])
         self.tick(ts(12, 3, 12, 30))
         self.assertEqual(len(self.modes.cmds), 1)       # settling
         self.tick(ts(12, 3, 13))
         self.assertEqual(self.cmds(), ["vacation", "preheat"])
+        self.run_ticks(ts(12, 3, 13, 30), ts(12, 5, 8))
+        self.assertEqual(self.cmds(), ["vacation", "preheat"])
+
+    # Back-to-back is by lodge-local calendar day, not hours (#20).
+    def run_ticks(self, start, end, step=30 * 60):
+        t = start
+        while t <= end:
+            self.tick(t)
+            t += step
+
+    def _b2b_case(self, checkout, arrival, first_tick, last_tick=None):
+        self.modes.occupancy = "home"                   # the stay leaves it Home
+        self.add(arrival=checkout - 2 * D, checkout=checkout)
+        self.add("u2", "B", arrival, arrival + 2 * D)
+        self.run_ticks(first_tick, last_tick or arrival - 5 * 60)
+
+    def test_next_day_arrival_is_back_to_back_whatever_the_hours(self):
+        # (checkout, next arrival): 29 h; 35 h where UTC puts the arrival two
+        # days later (22:00 -07:00 is 05:00Z next day); same day; just after
+        # lodge midnight.
+        for co, arr in [((12, 3, 11), (12, 4, 16)),
+                        ((12, 3, 11), (12, 4, 22)),
+                        ((12, 3, 11), (12, 3, 16)),
+                        ((12, 3, 23, 30), (12, 4, 23, 59))]:
+            with self.subTest(checkout=co, arrival=arr):
+                self.setUp()
+                # Delayed first tick: the engine was down past checkout + 1 h.
+                self._b2b_case(ts(*co), ts(*arr), ts(*co) + 3 * H)
+                self.assertEqual(self.modes.cmds, [])   # no vacation, no preheat
+                self.assertEqual(self.stay()["modes"]["vacation"]["result"],
+                                 "skipped_back_to_back")
+                self.assertEqual(self.stay("u2")["modes"]["preheat_wait"], engine.HOME_WAIT)
+                self.assertNotIn("preheat", self.stay("u2")["modes"])
+
+    def test_two_lodge_days_later_gets_vacation_though_utc_says_next_day(self):
+        # 22:00 -> 01:00 two lodge days on (27 h); in UTC it's only one day later.
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 22))
+        self.add("u2", "B", ts(12, 5, 1), ts(12, 7, 11))
+        self.run_ticks(ts(12, 3, 22, 30), ts(12, 4, 23))
+        self.assertEqual(self.cmds(), ["vacation", "preheat"])
+        self.assertEqual(self.modes.cmds[0][1]["request_id"],
+                         "stays:vacation:u1:%d" % ts(12, 3, 22))
+
+    def test_back_to_back_preheats_if_lodge_is_not_home(self):
+        self.modes.occupancy = "away"                   # someone set Away by hand
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
+        self.add("u2", "B", ts(12, 4, 16), ts(12, 6, 11))
+        self.run_ticks(ts(12, 3, 12), ts(12, 4, 15))
+        self.assertEqual(self.cmds(), ["preheat"])
+        self.assertNotIn("preheat_wait", self.stay("u2")["modes"])
+
+    def test_sent_vacation_then_manual_home_gets_no_preheat_until_away(self):
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
+        self.add("u2", "B", ts(12, 5, 9), ts(12, 6, 11))
+        self.tick(ts(12, 3, 12))
+        self.assertEqual(self.cmds(), ["vacation"])
+        # Someone puts the lodge back to Home by hand during the settle.
+        self.modes.active = {"id": "manual", "kind": "home", "status": "running"}
+        self.modes.occupancy = "home"
+        self.run_ticks(ts(12, 3, 12, 30), ts(12, 4, 10))
+        self.assertEqual(self.cmds(), ["vacation"])     # Home is never turned into Preparing
+        self.assertEqual(self.stay("u2")["modes"]["preheat_wait"], engine.HOME_WAIT)
+        self.assertNotIn("preheat", self.stay("u2")["modes"])
+        # Later set to Away: the normal preheat runs (bdl_modes clamps a late start).
+        self.modes.active = {"id": "manual2", "kind": "vacation", "status": "done"}
+        self.modes.occupancy = "away"
+        self.run_ticks(ts(12, 4, 10, 30), ts(12, 5, 8))
+        self.assertEqual(self.cmds(), ["vacation", "preheat"])
+        self.assertNotIn("preheat_wait", self.stay("u2")["modes"])
+
+    def test_status_failure_while_waiting_keeps_retrying(self):
+        self._b2b_case(ts(12, 3, 11), ts(12, 4, 16), ts(12, 3, 12), ts(12, 4, 8))
+        self.modes.status_fail = "HTTP 500"
+        self.modes.occupancy = "away"
+        self.tick(ts(12, 4, 9))
+        self.assertEqual(self.modes.cmds, [])
+        self.assertEqual([n[0] for n in self.notes], ["preheat"])
+        self.modes.status_fail = None
+        self.tick(ts(12, 4, 9, 30))
+        self.assertEqual(self.cmds(), ["preheat"])
+        self.assertEqual(self.recovered, ["preheat"])
+
+    def test_skipped_vacation_is_sent_once_if_next_stay_cancelled(self):
+        self._b2b_case(ts(12, 3, 11), ts(12, 4, 16), ts(12, 3, 12), ts(12, 3, 14))
+        self.assertEqual(self.modes.cmds, [])
+        self.edit("u2", cancelled=True)
+        self.run_ticks(ts(12, 3, 14, 30), ts(12, 4, 20))
+        self.assertEqual(self.modes.cmds, [("vacation", {
+            "request_id": "stays:vacation:u1:%d" % ts(12, 3, 11)})])
+        self.assertIsNone(self.stay("u2"))
+
+    def test_skipped_vacation_is_sent_once_if_next_stay_moved_out(self):
+        self.modes.occupancy = "home"
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
+        self.add("u2", "B", ts(12, 4, 16), ts(12, 6, 11))
+        self.run_ticks(ts(12, 3, 12), ts(12, 3, 14))
+        self.assertEqual(self.modes.cmds, [])
+        self.edit("u2", arrival=ts(12, 5, 16), checkout=ts(12, 7, 11))
+        self.run_ticks(ts(12, 3, 15), ts(12, 5, 15))
+        self.assertEqual(self.cmds(), ["vacation", "preheat"])
+
+    def test_moved_out_after_our_preheat_gets_one_new_preheat(self):
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
+        self.add("u2", "B", ts(12, 4, 16), ts(12, 6, 11))
+        self.tick(ts(12, 3, 12))                        # lodge away: preheat for u2
+        self.assertEqual(self.cmds(), ["preheat"])
+        self.edit("u2", arrival=ts(12, 5, 12), checkout=ts(12, 7, 11))
+        self.run_ticks(ts(12, 3, 13), ts(12, 3, 13, 30))
+        # Our reopened vacation replaces our own preheat: not a manual override.
+        self.assertEqual(self.cmds(), ["preheat", "vacation"])
+        self.run_ticks(ts(12, 3, 14), ts(12, 5, 11))
+        self.assertEqual(self.cmds(), ["preheat", "vacation", "preheat"])
+        self.assertEqual(self.modes.cmds[2][1]["arrival"], "2026-12-05T12:00:00-07:00")
+        self.assertEqual(self.stay("u2")["modes"]["preheat"]["result"], "preheat")
+
+    def test_withdrawal_vacation_settles_before_the_next_preheat(self):
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
+        self.add("u2", "B", ts(12, 4, 16), ts(12, 5, 11))
+        self.add("u3", "C", ts(12, 5, 16), ts(12, 7, 11))
+        self.run_ticks(ts(12, 3, 12), ts(12, 4, 8, 30))  # lodge away: preheat for u2
+        self.assertEqual(self.cmds(), ["preheat"])
+        self.modes.active["groups"][0]["status"] = "running"
+        self.edit("u2", cancelled=True)                 # after u1's vacation window
+        self.run_ticks(ts(12, 4, 9), ts(12, 4, 9, 30))
+        self.assertEqual(self.cmds(), ["preheat", "vacation"])     # no preheat while settling
+        self.assertIsNotNone(self.stay("u2"))           # kept until the vacation settles
+        self.run_ticks(ts(12, 4, 10), ts(12, 5, 15))
+        self.assertEqual(self.cmds(), ["preheat", "vacation", "preheat"])
+        self.assertEqual(self.modes.cmds[2][1]["arrival"], "2026-12-05T16:00:00-07:00")
+        self.assertIsNone(self.stay("u2"))
+        self.assertEqual(self.stay()["modes"]["vacation"]["result"], "missed")
+
+    def test_skipped_vacation_not_sent_when_cancelled_too_late(self):
+        self._b2b_case(ts(12, 3, 11), ts(12, 4, 16), ts(12, 3, 12), ts(12, 3, 14))
+        self.edit("u2", cancelled=True)
+        self.tick(ts(12, 4, 1))                         # > checkout + 1 h + 12 h
+        self.assertEqual(self.modes.cmds, [])
+        self.assertEqual(self.stay()["modes"]["vacation"]["result"], "missed")
+
+    def test_withdrawn_preheat_and_reopened_vacation_send_one_vacation(self):
+        self.add(arrival=ts(12, 1, 16), checkout=ts(12, 3, 11))
+        self.add("u2", "B", ts(12, 4, 16), ts(12, 6, 11))
+        self.tick(ts(12, 3, 12))                        # lodge away: preheat for u2
+        self.assertEqual(self.cmds(), ["preheat"])
+        self.modes.active["groups"][0]["status"] = "done"
+        self.edit("u2", cancelled=True)
+        self.run_ticks(ts(12, 3, 13), ts(12, 4, 20))
+        self.assertEqual(self.cmds(), ["preheat", "vacation"])
+        self.assertEqual(self.modes.cmds[1][1]["request_id"],
+                         "stays:withdraw:u2:%d" % ts(12, 4, 16))
+        self.assertEqual(self.stay()["modes"]["vacation"]["result"], "sent")
 
     def test_modes_failure_notifies_once_and_retries(self):
         self.modes.fail = "HTTP 500: boom"
