@@ -42,12 +42,12 @@ DEFAULTS = {
     "pin_blocklist": (),            # e.g. owner / staff codes
     "preheat_horizon_h": 48.0,
     "vacation_delay_h": 1.0,
-    "back_to_back_h": 24.0,
     "vacation_max_late_h": 12.0,    # don't send a vacation this overdue
     "preheat_settle_min": 60.0,     # gap between our vacation and preheat
 }
 
 H = 3600.0
+HOME_WAIT = "lodge already home"
 FINAL_OPS = ("done", "failed", "cancelled", "superseded")
 MARKER = "stays:%s "
 REMARKS = "stays:%s (managed by the Stays app)"
@@ -452,25 +452,45 @@ class Engine:
             return
         self._ok(r, "preheat_orphan")
         log.info("%s: cancelled; bdl_modes %s (preheat withdrawn)", label, p["withdrawn"])
+        return p["withdrawn"] == "vacation"
+
+    def _day(self, ts):
+        """The lodge-local calendar date of ``ts``."""
+        return dt.datetime.fromtimestamp(ts, self.tz).date()
+
+    def _back_to_back(self, r, live):
+        """The next live stay arriving on the checkout's lodge-local day or
+        the day after (calendar days, not hours: the day-before preheat would
+        already have started while ``r`` was in), else None."""
+        last_day = self._day(r["checkout"]) + dt.timedelta(days=1)
+        nxt = [o for o in live if o is not r and o["checkout"] > r["checkout"] and
+               self._day(o["arrival"]) <= last_day]
+        return min(nxt, key=lambda o: o["arrival"]) if nxt else None
 
     def _modes_pass(self, now):
         for r in self.recs:
             r.setdefault("modes", {})
         live = [r for r in self.recs if not r.get("cancelled")]
         current = [r for r in live if r["arrival"] <= now < r["checkout"]]
+        withdrew_vac = False
         for r in self.recs:
             if r.get("cancelled"):
-                self._withdraw_preheat(r, bool(current))
+                withdrew_vac = bool(self._withdraw_preheat(r, bool(current))) or withdrew_vac
         delay = self.cfg["vacation_delay_h"] * H
         vacation_pending, last_vac = False, None
         for r in sorted(live, key=lambda x: x["checkout"]):
             if r["checkout"] > now:
                 continue
             v = r["modes"].get("vacation")
+            b2b = self._back_to_back(r, live)
             if v and v["checkout"] == r["checkout"]:
                 if v["result"] == "sent":
                     last_vac = max(last_vac or 0, v["at"])
-                continue
+                # A skipped vacation is decided again if the next stay was
+                # cancelled or moved out of the window.
+                if v["result"] != "skipped_back_to_back" or b2b:
+                    continue
+                log.info("%s: back-to-back stay gone; deciding vacation again", self._label(r))
             due = r["checkout"] + delay
             if now < due:
                 vacation_pending = True
@@ -479,12 +499,16 @@ class Engine:
                 self._record(r, "vacation", "missed", r["checkout"], now)
                 log.info("%s: vacation not sent (checkout too long ago)", self._label(r))
                 continue
-            b2b = [o for o in live if o is not r and o["checkout"] > r["checkout"] and
-                   o["arrival"] < r["checkout"] + self.cfg["back_to_back_h"] * H]
             if b2b:
                 self._record(r, "vacation", "skipped_back_to_back", r["checkout"], now)
                 log.info("%s: no vacation, %s is back-to-back", self._label(r),
-                         self._label(b2b[0]))
+                         self._label(b2b))
+                continue
+            if withdrew_vac:
+                # A cancelled stay's withdrawn preheat already sent vacation
+                # this tick: don't send a second one.
+                self._record(r, "vacation", "sent", r["checkout"], now, via="withdraw")
+                last_vac = now
                 continue
             if self._modes_call(r, "vacation", "vacation", r["checkout"], now,
                                 request_id="%s:vacation:%s:%d" % (
@@ -513,12 +537,16 @@ class Engine:
         elif last_vac and now - last_vac < self.cfg["preheat_settle_min"] * 60:
             wait = "letting the vacation settle"
         if wait:
-            if n["modes"].get("preheat_wait") != wait:
-                n["modes"]["preheat_wait"] = wait
-                log.info("%s: preheat deferred (%s)", self._label(n), wait)
+            self._wait(n, wait)
             return
-        n["modes"].pop("preheat_wait", None)
+        if n["modes"].get("preheat_wait") != HOME_WAIT:
+            n["modes"].pop("preheat_wait", None)
         self._modes_call(n, "preheat", "preheat", n["arrival"], now)
+
+    def _wait(self, r, wait):
+        if r["modes"].get("preheat_wait") != wait:
+            r["modes"]["preheat_wait"] = wait
+            log.info("%s: preheat deferred (%s)", self._label(r), wait)
 
     def _record(self, r, key, result, ref, now, **extra):
         r["modes"][key] = dict({"result": result, "at": now,
@@ -534,7 +562,8 @@ class Engine:
                 prev = r["modes"].get("preheat")
                 prev_op = prev.get("op_id") if prev else None
                 owned = bool(prev_op and prev.get("owned"))
-                act = (self.modes.status() or {}).get("active") or {}
+                status = self.modes.status() or {}
+                act = status.get("active") or {}
                 live = act.get("kind") == "preheat" and act.get("status") not in FINAL_OPS
                 if prev_op and (act.get("id") != prev_op or not live):
                     # Cancelled, finished or replaced outside this app:
@@ -550,6 +579,13 @@ class Engine:
                         self.modes.command("update_arrival", arrival=self.iso(ref))
                         result = "update_arrival"
                     extra = {"op_id": act.get("id"), "owned": owned}
+                elif status.get("occupancy") == "home":
+                    # Already Home (a back-to-back stay, or set by hand after
+                    # a vacation): a preheat would turn Home into Preparing.
+                    # Nothing recorded, so it's checked again next tick.
+                    self._wait(r, HOME_WAIT)
+                    self._ok(r, key)
+                    return True
                 else:
                     res = self.modes.command("preheat", arrival=self.iso(ref),
                                              request_id="%s:preheat:%s:%d" % (
@@ -561,8 +597,12 @@ class Engine:
                 self.modes.command(cmd, request_id=request_id)
                 result = "sent"
         except Exception as exc:  # noqa: BLE001
+            if key == "preheat":
+                r["modes"].pop("preheat_wait", None)
             self._fail(r, key, "bdl_modes %s failed: %s" % (cmd, exc))
             return False
+        if key == "preheat":
+            r["modes"].pop("preheat_wait", None)
         self._record(r, key, result, ref, now, **extra)
         if result == "overridden":
             return True

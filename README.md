@@ -53,8 +53,10 @@ developer API:
 (`modes_url`, e.g. `http://192.168.10.217:5050/api/appdaemon/bdl_modes` at
 the lodge, and `modes_api_key`), same rules as bdl_stays: preheat the next
 arrival within 48 h (stable request ids, `update_arrival` when it moves),
-vacation an hour after checkout unless the next arrival is within 24 h (skipped
-if more than 12 h late), and a cancelled stay's preheat is withdrawn (cancel,
+vacation an hour after checkout unless the next stay arrives on the checkout
+day or the day after, lodge time (skipped if more than 12 h late; decided again
+if that next stay is cancelled or moved), no new preheat while the lodge is
+already Home (checked every tick until arrival), and a cancelled stay's preheat is withdrawn (cancel,
 or vacation if the ramp already started and nobody is in). The app only
 touches bdl_modes operations it started, and a manual change at the lodge wins.
 
